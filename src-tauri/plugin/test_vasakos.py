@@ -634,148 +634,88 @@ class LimineConInstantaneas(unittest.TestCase):
     def _default_limine(self):
         return (self.raiz / vasakos.ARCHIVO_LIMINE).read_text(encoding="utf-8")
 
-    # ── UUID de la raíz ────────────────────────────────────────────────────
+    # ── cmdline heredado de archinstall ────────────────────────────────────
 
-    def test_el_uuid_sale_de_la_linea_de_la_raiz(self):
-        self._escribir("etc/fstab", self.FSTAB)
-        self.assertEqual(vasakos._uuid_de_la_raiz(self.raiz), self.UUID)
+    CRYPT = "cryptdevice=UUID=9f8e7d6c-0000-4000-8000-112233445566:root root=/dev/mapper/root rw"
+    CONF_ARCHINSTALL = "timeout: 5\n\n/Arch Linux\n    protocol: linux\n    cmdline: {}\n"
 
-    def test_el_uuid_no_se_confunde_con_otro_punto_de_montaje(self):
-        # El ESP va primero y tiene otro UUID: tiene que ganar la línea de `/`.
-        self._escribir(
-            "etc/fstab",
-            "UUID=AAAA-BBBB /boot vfat rw 0 2\n"
-            f"UUID={self.UUID} / btrfs subvol=/@ 0 0\n",
+    def _conf_de_archinstall(self, cmdline, ruta="boot/EFI/arch-limine/limine.conf"):
+        self._escribir(ruta, self.CONF_ARCHINSTALL.format(cmdline))
+
+    def _cmdline(self, es_btrfs):
+        vasakos._escribir_default_limine(self.raiz, es_btrfs)
+        return next(
+            l for l in self._default_limine().splitlines() if l.startswith("KERNEL_CMDLINE")
         )
-        self.assertEqual(vasakos._uuid_de_la_raiz(self.raiz), self.UUID)
 
-    def test_una_raiz_que_no_es_uuid_devuelve_none(self):
-        self._escribir("etc/fstab", "/dev/sda2 / ext4 rw 0 1\nLABEL=x /home ext4 rw 0 2\n")
-        self.assertIsNone(vasakos._uuid_de_la_raiz(self.raiz))
+    def test_la_base_se_lee_del_limine_conf_uefi_de_archinstall(self):
+        self._conf_de_archinstall(self.CRYPT)
+        self.assertEqual(vasakos._cmdline_base_de_archinstall(self.raiz), self.CRYPT)
 
-    def test_sin_fstab_el_uuid_es_none(self):
-        self.assertIsNone(vasakos._uuid_de_la_raiz(self.raiz))
+    def test_la_base_se_lee_del_limine_conf_bios_de_archinstall(self):
+        self._conf_de_archinstall("root=UUID=abc rw", "boot/limine/limine.conf")
+        self.assertEqual(vasakos._cmdline_base_de_archinstall(self.raiz), "root=UUID=abc rw")
+
+    def test_sin_limine_conf_de_archinstall_la_base_es_none(self):
+        self.assertIsNone(vasakos._cmdline_base_de_archinstall(self.raiz))
+
+    def test_los_extras_conservan_el_cryptdevice_y_agregan_apparmor(self):
+        # El bug: reconstruir root=UUID=<fstab> tiraba esto y LUKS no arrancaba.
+        linea = vasakos._cmdline_con_extras(self.CRYPT, False)
+        self.assertIn("cryptdevice=UUID=9f8e7d6c-0000-4000-8000-112233445566:root", linea)
+        self.assertIn("root=/dev/mapper/root", linea)
+        self.assertIn("quiet", linea.split())
+        self.assertIn("splash", linea.split())
+        self.assertTrue(linea.endswith("apparmor"))
+        self.assertRegex(linea, r"lsm=[a-z,]*,apparmor$")
+
+    def test_los_extras_en_btrfs_agregan_el_subvolumen(self):
+        self.assertIn("rootflags=subvol=@", vasakos._cmdline_con_extras("root=UUID=a rw", True).split())
+
+    def test_los_extras_no_duplican_lo_que_ya_trae_la_base(self):
+        linea = vasakos._cmdline_con_extras("root=UUID=a rootflags=subvol=@ quiet splash", True)
+        for opcion in ("rootflags=subvol=@", "quiet", "splash"):
+            self.assertEqual(linea.split().count(opcion), 1, opcion)
+
+    def test_los_extras_sin_btrfs_no_agregan_el_subvolumen(self):
+        self.assertNotIn("subvol", vasakos._cmdline_con_extras("root=UUID=a rw", False))
+
+    def test_default_limine_hereda_el_cryptdevice_de_archinstall(self):
+        self._conf_de_archinstall(self.CRYPT)
+        linea = self._cmdline(True)
+        self.assertIn("cryptdevice=UUID=9f8e7d6c-0000-4000-8000-112233445566:root", linea)
+        self.assertIn("root=/dev/mapper/root", linea)
+        self.assertIn("rootflags=subvol=@", linea)
+        self.assertTrue(vasakos._pide_apparmor(linea))
+
+    def test_sin_base_se_agrega_con_mas_igual_y_no_se_escribe_root(self):
+        linea = self._cmdline(True)
+        self.assertTrue(linea.startswith("KERNEL_CMDLINE[default]+="))
+        self.assertNotIn("root=", linea)
+        self.assertNotIn("cryptdevice", linea)
+        self.assertIn("rootflags=subvol=@", linea)
+        self.assertTrue(vasakos._pide_apparmor(linea))
+
+    def test_sin_base_y_sin_btrfs_no_agrega_el_subvolumen(self):
+        self.assertNotIn("subvol", self._cmdline(False))
 
     # ── /etc/default/limine ────────────────────────────────────────────────
 
     def test_default_limine_lleva_las_cinco_claves(self):
-        vasakos._escribir_default_limine(self.raiz, self.UUID, True)
+        vasakos._escribir_default_limine(self.raiz, True)
         texto = self._default_limine()
         for clave in (
             'ESP_PATH="/boot"',
-            "KERNEL_CMDLINE[default]=",
+            "KERNEL_CMDLINE[default]",
             "FIND_BOOTLOADERS=yes",
             'BOOT_ORDER="VasakOS, *, Windows Boot Manager, Snapshots"',
             "MAX_SNAPSHOT_ENTRIES=3",
         ):
             self.assertIn(clave, texto)
 
-    def _cmdline(self, es_btrfs):
-        vasakos._escribir_default_limine(self.raiz, self.UUID, es_btrfs)
-        return next(
-            l for l in self._default_limine().splitlines() if l.startswith("KERNEL_CMDLINE")
-        )
-
-    def test_la_cmdline_monta_el_subvolumen_y_enciende_apparmor(self):
-        vasakos._escribir_default_limine(self.raiz, self.UUID, True)
-        linea = next(
-            l for l in self._default_limine().splitlines() if l.startswith("KERNEL_CMDLINE")
-        )
-        self.assertIn(f"root=UUID={self.UUID}", linea)
-        self.assertIn("rootflags=subvol=@", linea)
-        # `lsm=` reemplaza la lista entera: apparmor tiene que ir adentro, al final.
-        self.assertRegex(linea, r"lsm=[a-z,]*,apparmor(\s|\")")
-        self.assertTrue(vasakos._pide_apparmor(linea))
-
     def test_se_escribe_donde_lee_limine_aunque_no_exista_etc_default(self):
-        vasakos._escribir_default_limine(self.raiz, self.UUID, True)
+        vasakos._escribir_default_limine(self.raiz, True)
         self.assertTrue((self.raiz / "etc" / "default" / "limine").is_file())
-
-    def test_con_btrfs_la_cmdline_lleva_el_subvolumen(self):
-        self.assertIn("rootflags=subvol=@", self._cmdline(True))
-
-    def test_sin_btrfs_la_cmdline_no_lleva_el_subvolumen(self):
-        linea = self._cmdline(False)
-        self.assertNotIn("rootflags", linea)
-        self.assertNotIn("subvol", linea)
-        self.assertIn(f"root=UUID={self.UUID} rw", linea)
-
-    def test_apparmor_y_splash_van_en_cualquier_sistema_de_archivos(self):
-        for es_btrfs in (True, False):
-            with self.subTest(es_btrfs=es_btrfs):
-                linea = self._cmdline(es_btrfs)
-                self.assertRegex(linea, r"lsm=[a-z,]*,apparmor(\s|\")")
-                self.assertTrue(vasakos._pide_apparmor(linea))
-                self.assertIn("quiet splash", linea)
-
-    # ── Tipo de sistema de archivos de la raíz ─────────────────────────────
-
-    def test_el_fs_sale_de_la_linea_de_la_raiz(self):
-        for fs in ("btrfs", "ext4", "xfs"):
-            with self.subTest(fs=fs):
-                self._escribir(
-                    "etc/fstab",
-                    "UUID=AAAA-BBBB /boot vfat rw 0 2\n"
-                    f"UUID={self.UUID} / {fs} rw,relatime 0 1\n"
-                    f"UUID={self.UUID} /home btrfs rw 0 0\n",
-                )
-                self.assertEqual(vasakos._fs_de_la_raiz(self.raiz), fs)
-
-    def test_sin_fstab_el_fs_es_none(self):
-        self.assertIsNone(vasakos._fs_de_la_raiz(self.raiz))
-
-    def test_sin_linea_de_raiz_el_fs_es_none(self):
-        self._escribir("etc/fstab", "UUID=AAAA-BBBB /boot vfat rw 0 2\n")
-        self.assertIsNone(vasakos._fs_de_la_raiz(self.raiz))
-
-    # ── Hook de overlayfs ──────────────────────────────────────────────────
-
-    def test_el_hook_va_justo_despues_de_filesystems(self):
-        hooks = "base udev autodetect modconf block filesystems fsck".split()
-        self.assertEqual(
-            vasakos._hooks_con_overlayfs(hooks),
-            "base udev autodetect modconf block filesystems btrfs-overlayfs fsck".split(),
-        )
-
-    def test_con_hooks_de_systemd_va_la_variante_sd(self):
-        hooks = "base systemd autodetect modconf block filesystems fsck".split()
-        self.assertEqual(
-            vasakos._hooks_con_overlayfs(hooks),
-            "base systemd autodetect modconf block filesystems "
-            "sd-btrfs-overlayfs fsck".split(),
-        )
-        # Un `sd-*` suelto también marca el estilo systemd.
-        con_sd = "base sd-vconsole block filesystems".split()
-        self.assertIn("sd-btrfs-overlayfs", vasakos._hooks_con_overlayfs(con_sd))
-
-    def test_el_hook_no_se_duplica(self):
-        hooks = "base udev filesystems btrfs-overlayfs fsck".split()
-        self.assertIsNone(vasakos._hooks_con_overlayfs(hooks))
-        sd = "base systemd filesystems sd-btrfs-overlayfs fsck".split()
-        self.assertIsNone(vasakos._hooks_con_overlayfs(sd))
-
-    def test_sin_filesystems_el_hook_va_al_final(self):
-        hooks = "base udev block".split()
-        self.assertEqual(
-            vasakos._hooks_con_overlayfs(hooks), "base udev block btrfs-overlayfs".split()
-        )
-
-    def test_no_se_modifica_la_lista_de_entrada(self):
-        hooks = ["base", "filesystems"]
-        vasakos._hooks_con_overlayfs(hooks)
-        self.assertEqual(hooks, ["base", "filesystems"])
-
-    def test_el_hook_se_escribe_en_mkinitcpio_conf(self):
-        self._escribir(
-            "etc/mkinitcpio.conf",
-            "MODULES=()\nHOOKS=(base udev block filesystems fsck)\nCOMPRESSION=zstd\n",
-        )
-        vasakos._agregar_hook_overlayfs(self.raiz)
-        texto = (self.raiz / "etc" / "mkinitcpio.conf").read_text(encoding="utf-8")
-        self.assertIn("HOOKS=(base udev block filesystems btrfs-overlayfs fsck)", texto)
-        self.assertIn("COMPRESSION=zstd", texto)
-
-    # ── El ajuste entero ───────────────────────────────────────────────────
 
     def _destino_completo(self):
         self._escribir("etc/fstab", self.FSTAB)
@@ -832,13 +772,11 @@ class LimineConInstantaneas(unittest.TestCase):
         vasakos._configurar_limine(self.raiz, self.inst)
         self.assertTrue(conf.read_text(encoding="utf-8").startswith(vasakos.MARCA_INICIO))
 
-    def test_sin_uuid_no_se_toca_nada_y_no_se_aborta(self):
-        self._escribir("etc/fstab", "/dev/sda2 / ext4 rw 0 1\n")
-
+    def test_configurar_en_luks_conserva_el_cryptdevice(self):
+        self._destino_completo()
+        self._conf_de_archinstall(self.CRYPT)
         vasakos._configurar_limine(self.raiz, self.inst)
-
-        self.assertEqual(self.inst.ordenes, [])
-        self.assertFalse((self.raiz / vasakos.ARCHIVO_LIMINE).exists())
+        self.assertIn("cryptdevice=UUID=9f8e7d6c", self._default_limine())
 
     def test_esta_en_el_flujo_de_los_ajustes(self):
         import inspect
