@@ -1143,7 +1143,11 @@ pub fn planificar_manual(
             // conserva, con el que ya tiene —y `null` si archinstall no lo
             // conoce, que en una partición que no va a formatear le da igual.
             sistema_archivos: if a.formatear {
-                Some(if es_arranque { "fat32" } else { fs.como_archinstall() })
+                Some(if es_arranque {
+                    "fat32"
+                } else {
+                    fs.como_archinstall()
+                })
             } else {
                 existente
                     .sistema_archivos
@@ -1341,8 +1345,7 @@ mod tests {
         ] {
             for cifrar in [false, true] {
                 let disco = disco_con_windows(500, 512);
-                let plan =
-                    planificar_junto_a(&disco, Firmware::Uefi, fs, cifrar).unwrap();
+                let plan = planificar_junto_a(&disco, Firmware::Uefi, fs, cifrar).unwrap();
 
                 let esp = plan
                     .particiones
@@ -1372,8 +1375,7 @@ mod tests {
         ] {
             for cifrar in [false, true] {
                 let disco = disco_con_windows(500, 512);
-                let plan =
-                    planificar_junto_a(&disco, Firmware::Uefi, fs, cifrar).unwrap();
+                let plan = planificar_junto_a(&disco, Firmware::Uefi, fs, cifrar).unwrap();
                 let victimas: Vec<&str> = plan
                     .a_destruir(&disco)
                     .iter()
@@ -1425,7 +1427,11 @@ mod tests {
                     planificar_junto_a(&disco, Firmware::Uefi, SistemaArchivos::Btrfs, false)
                         .unwrap();
 
-                for p in plan.particiones.iter().filter(|p| p.accion == Accion::Crear) {
+                for p in plan
+                    .particiones
+                    .iter()
+                    .filter(|p| p.accion == Accion::Crear)
+                {
                     let inicio = p.inicio_mib * MIB;
                     let fin = inicio + p.tamano_mib * MIB;
                     for e in &disco.particiones {
@@ -1524,8 +1530,11 @@ mod tests {
         let plan =
             planificar_junto_a(&disco, Firmware::Uefi, SistemaArchivos::Btrfs, false).unwrap();
 
-        let esps: Vec<&ParticionPlaneada> =
-            plan.particiones.iter().filter(|p| p.rol == Rol::Esp).collect();
+        let esps: Vec<&ParticionPlaneada> = plan
+            .particiones
+            .iter()
+            .filter(|p| p.rol == Rol::Esp)
+            .collect();
         assert_eq!(esps.len(), 1, "el plan trae más de un ESP: {esps:?}");
         assert_eq!(esps[0].accion, Accion::Conservar, "se hizo un tercer ESP");
         assert_eq!(esps[0].ruta.as_deref(), Some("/dev/sda4"));
@@ -1726,8 +1735,16 @@ mod tests {
                     .iter()
                     .find(|p| p.ruta == "/dev/sda3")
                     .unwrap();
-                assert_eq!(raiz.inicio_mib * MIB, destino.inicio_bytes, "{fs:?}/{cifrar}");
-                assert_eq!(raiz.tamano_mib * MIB, destino.tamano_bytes, "{fs:?}/{cifrar}");
+                assert_eq!(
+                    raiz.inicio_mib * MIB,
+                    destino.inicio_bytes,
+                    "{fs:?}/{cifrar}"
+                );
+                assert_eq!(
+                    raiz.tamano_mib * MIB,
+                    destino.tamano_bytes,
+                    "{fs:?}/{cifrar}"
+                );
 
                 // El ESP de Windows se conserva, igual que en el otro modo.
                 let esp = plan.particiones.iter().find(|p| p.rol == Rol::Esp).unwrap();
@@ -1870,7 +1887,11 @@ mod tests {
 
         let plan =
             planificar_junto_a(&disco, Firmware::Uefi, SistemaArchivos::Btrfs, false).unwrap();
-        let raiz = plan.particiones.iter().find(|p| p.rol == Rol::Raiz).unwrap();
+        let raiz = plan
+            .particiones
+            .iter()
+            .find(|p| p.rol == Rol::Raiz)
+            .unwrap();
 
         // El hueco de atrás son ~449 GiB; el de adelante, 30. Elegir el chico
         // daría una raíz de 30 GiB, que entra en el mínimo y por eso ninguna
@@ -1921,9 +1942,14 @@ mod tests {
             },
         ];
 
-        let plan =
-            planificar_sobre(&disco, "/dev/sda2", Firmware::Uefi, SistemaArchivos::Btrfs, false)
-                .unwrap();
+        let plan = planificar_sobre(
+            &disco,
+            "/dev/sda2",
+            Firmware::Uefi,
+            SistemaArchivos::Btrfs,
+            false,
+        )
+        .unwrap();
 
         let esp = plan.particiones.iter().find(|p| p.rol == Rol::Esp).unwrap();
         assert_eq!(esp.accion, Accion::Crear);
@@ -1942,7 +1968,10 @@ mod tests {
                 e.fin_bytes()
             );
         }
-        assert!(fin <= disco.tamano_bytes - mib, "se mete en la copia del GPT");
+        assert!(
+            fin <= disco.tamano_bytes - mib,
+            "se mete en la copia del GPT"
+        );
 
         // Y se pierde la raíz vieja, que es lo que se eligió, y sólo eso: el
         // `/boot` viejo queda intacto aunque ya no sirva para nada.
@@ -2121,7 +2150,8 @@ mod tests {
     fn en_bios_el_arranque_es_ext4_y_sin_esp() {
         // `esp` marcaría una partición de sistema EFI en un disco que arranca por
         // BIOS, y fat32 no hace falta porque acá no hay firmware que lo lea.
-        let plan = planificar(&disco_de(50), Firmware::Bios, SistemaArchivos::Btrfs, false).unwrap();
+        let plan =
+            planificar(&disco_de(50), Firmware::Bios, SistemaArchivos::Btrfs, false).unwrap();
         let arranque = &plan[0];
 
         assert_eq!(arranque.sistema_archivos, Some("ext4"));
@@ -2132,7 +2162,8 @@ mod tests {
     #[test]
     fn en_uefi_el_arranque_sigue_siendo_el_esp() {
         // Que el arreglo de BIOS no haya cambiado el camino que ya funcionaba.
-        let plan = planificar(&disco_de(50), Firmware::Uefi, SistemaArchivos::Btrfs, false).unwrap();
+        let plan =
+            planificar(&disco_de(50), Firmware::Uefi, SistemaArchivos::Btrfs, false).unwrap();
         let esp = &plan[0];
 
         assert_eq!(esp.sistema_archivos, Some("fat32"));
@@ -2174,7 +2205,8 @@ mod tests {
 
     #[test]
     fn btrfs_deja_el_punto_de_montaje_en_el_subvolumen() {
-        let plan = planificar(&disco_de(50), Firmware::Uefi, SistemaArchivos::Btrfs, false).unwrap();
+        let plan =
+            planificar(&disco_de(50), Firmware::Uefi, SistemaArchivos::Btrfs, false).unwrap();
         let raiz = plan.last().unwrap();
 
         // Éste es el bug que borra la instalación: con `mountpoint` y
@@ -2207,7 +2239,10 @@ mod tests {
         // El firmware lee el ESP antes de que exista nada que pueda descifrarlo.
         // Cifrarlo produce un equipo que no arranca.
         assert!(!esp.cifrada);
-        assert!(plan.last().unwrap().cifrada, "la raíz sí tiene que ir cifrada");
+        assert!(
+            plan.last().unwrap().cifrada,
+            "la raíz sí tiene que ir cifrada"
+        );
     }
 
     #[test]
@@ -2215,15 +2250,25 @@ mod tests {
         let mut nvme = disco_de(50);
         nvme.nvme = true;
         let plan = planificar(&nvme, Firmware::Uefi, SistemaArchivos::Btrfs, false).unwrap();
-        assert!(plan.last().unwrap().opciones_montaje.contains(&"compress=zstd:1".to_string()));
+        assert!(plan
+            .last()
+            .unwrap()
+            .opciones_montaje
+            .contains(&"compress=zstd:1".to_string()));
 
-        let plan = planificar(&disco_de(50), Firmware::Uefi, SistemaArchivos::Btrfs, false).unwrap();
-        assert!(plan.last().unwrap().opciones_montaje.contains(&"compress=zstd".to_string()));
+        let plan =
+            planificar(&disco_de(50), Firmware::Uefi, SistemaArchivos::Btrfs, false).unwrap();
+        assert!(plan
+            .last()
+            .unwrap()
+            .opciones_montaje
+            .contains(&"compress=zstd".to_string()));
     }
 
     #[test]
     fn un_disco_chico_se_rechaza_antes_de_tocarlo() {
-        let err = planificar(&disco_de(8), Firmware::Uefi, SistemaArchivos::Btrfs, false).unwrap_err();
+        let err =
+            planificar(&disco_de(8), Firmware::Uefi, SistemaArchivos::Btrfs, false).unwrap_err();
         assert_eq!(
             err,
             ErrorPlan::Chico {
@@ -2269,7 +2314,11 @@ mod tests {
         let mut puntos: Vec<&str> = SUBVOLUMENES.iter().map(|(_, p)| *p).collect();
         puntos.sort_unstable();
         puntos.dedup();
-        assert_eq!(puntos.len(), cantidad, "hay dos subvolúmenes en el mismo punto");
+        assert_eq!(
+            puntos.len(),
+            cantidad,
+            "hay dos subvolúmenes en el mismo punto"
+        );
 
         // Todos absolutos: archinstall los usa tal cual para armar la ruta
         // bajo el destino, y uno relativo terminaría montado en el directorio
@@ -2473,11 +2522,7 @@ mod tests {
         // `/boot` en una partición que no es el ESP: no arrancaría, y se
         // descubriría al reiniciar.
         assert_eq!(
-            uefi(vec![
-                asignar("/dev/sda3", Some("/boot"), true),
-                raiz()
-            ])
-            .unwrap_err(),
+            uefi(vec![asignar("/dev/sda3", Some("/boot"), true), raiz()]).unwrap_err(),
             ErrorPlan::ArranqueNoEsEsp {
                 ruta: "/dev/sda3".into()
             }
@@ -2504,7 +2549,12 @@ mod tests {
 
         // Un punto de montaje inventado.
         assert_eq!(
-            uefi(vec![boot(), raiz(), asignar("/dev/sda3", Some("/hone"), false)]).unwrap_err(),
+            uefi(vec![
+                boot(),
+                raiz(),
+                asignar("/dev/sda3", Some("/hone"), false)
+            ])
+            .unwrap_err(),
             ErrorPlan::PuntoDeMontajeDesconocido {
                 punto: "/hone".into()
             }
@@ -2659,9 +2709,9 @@ mod tests {
     fn un_disco_usado() -> impl Strategy<Value = Disco> {
         // Hasta seis particiones, cada una con el hueco que la precede.
         (
-            20u64..2048,                                    // tamaño del disco en GiB
+            20u64..2048, // tamaño del disco en GiB
             proptest::collection::vec((0u64..4096, 1u64..60_000, 0usize..3), 0..6),
-            any::<bool>(),                                  // ¿hay ESP?
+            any::<bool>(), // ¿hay ESP?
             512u64..=4096,
             // Cuántos bytes se corre la tabla entera. Casi siempre cero, que es
             // lo que hace cualquier particionador desde hace quince años; pero
@@ -2715,7 +2765,7 @@ mod tests {
                         } else {
                             None
                         },
-                        });
+                    });
                     cursor += tamano;
                 }
 
@@ -2739,15 +2789,9 @@ mod tests {
             ("borrar", EsquemaDisco::BorrarTodo, None),
             ("al lado", EsquemaDisco::JuntoAOtroSistema, None),
         ] {
-            if let Ok(p) = planificar_con(
-                disco,
-                esquema,
-                particion,
-                &[],
-                Firmware::Uefi,
-                fs,
-                cifrar,
-            ) {
+            if let Ok(p) =
+                planificar_con(disco, esquema, particion, &[], Firmware::Uefi, fs, cifrar)
+            {
                 salida.push((nombre, p));
             }
         }
@@ -2786,9 +2830,7 @@ mod tests {
                                 formatear: formatear_otra,
                             });
                         }
-                        if let Ok(p) =
-                            planificar_manual(disco, &a, Firmware::Uefi, fs, cifrar)
-                        {
+                        if let Ok(p) = planificar_manual(disco, &a, Firmware::Uefi, fs, cifrar) {
                             salida.push(("manual", p));
                         }
                     }
@@ -2840,8 +2882,14 @@ mod tests {
             }
         }
 
-        assert!(total > 300, "sólo {total} planes en 300 discos: casi todos vacíos");
-        assert!(con_sobre > 20, "sólo {con_sobre} planes «sobre una partición»");
+        assert!(
+            total > 300,
+            "sólo {total} planes en 300 discos: casi todos vacíos"
+        );
+        assert!(
+            con_sobre > 20,
+            "sólo {con_sobre} planes «sobre una partición»"
+        );
         assert!(con_al_lado > 20, "sólo {con_al_lado} planes «al lado»");
         assert!(con_manual > 20, "sólo {con_manual} planes manuales");
         // Sin discos desalineados, las tres comprobaciones de alineación —una
@@ -3091,6 +3139,4 @@ mod tests {
             }
         }
     }
-
-
 }

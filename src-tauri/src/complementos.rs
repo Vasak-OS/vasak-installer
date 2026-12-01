@@ -262,7 +262,11 @@ detectar = "gpu-amd"
         let contenido = include_str!("../complementos.toml");
         let catalogo = parsear(contenido).expect("complementos.toml tiene que parsear");
 
-        assert!(catalogo.len() > 5, "salieron {} complementos", catalogo.len());
+        assert!(
+            catalogo.len() > 5,
+            "salieron {} complementos",
+            catalogo.len()
+        );
 
         for c in &catalogo {
             assert!(!c.id.is_empty());

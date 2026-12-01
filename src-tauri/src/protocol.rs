@@ -431,7 +431,10 @@ mod tests {
         claves.sort_unstable();
         claves.dedup();
         assert_eq!(claves.len(), cantidad, "hay un paso repetido en TODOS");
-        assert_eq!(cantidad, 10, "se agregó o se quitó un paso sin actualizar el test");
+        assert_eq!(
+            cantidad, 10,
+            "se agregó o se quitó un paso sin actualizar el test"
+        );
     }
 
     /// `Resultado` va sin etiqueta dentro del `reply`, así que el frontend lee
