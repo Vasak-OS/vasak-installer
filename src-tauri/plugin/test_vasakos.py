@@ -659,7 +659,7 @@ class LimineConInstantaneas(unittest.TestCase):
     # ── /etc/default/limine ────────────────────────────────────────────────
 
     def test_default_limine_lleva_las_cinco_claves(self):
-        vasakos._escribir_default_limine(self.raiz, self.UUID)
+        vasakos._escribir_default_limine(self.raiz, self.UUID, True)
         texto = self._default_limine()
         for clave in (
             'ESP_PATH="/boot"',
@@ -670,8 +670,14 @@ class LimineConInstantaneas(unittest.TestCase):
         ):
             self.assertIn(clave, texto)
 
+    def _cmdline(self, es_btrfs):
+        vasakos._escribir_default_limine(self.raiz, self.UUID, es_btrfs)
+        return next(
+            l for l in self._default_limine().splitlines() if l.startswith("KERNEL_CMDLINE")
+        )
+
     def test_la_cmdline_monta_el_subvolumen_y_enciende_apparmor(self):
-        vasakos._escribir_default_limine(self.raiz, self.UUID)
+        vasakos._escribir_default_limine(self.raiz, self.UUID, True)
         linea = next(
             l for l in self._default_limine().splitlines() if l.startswith("KERNEL_CMDLINE")
         )
@@ -682,8 +688,45 @@ class LimineConInstantaneas(unittest.TestCase):
         self.assertTrue(vasakos._pide_apparmor(linea))
 
     def test_se_escribe_donde_lee_limine_aunque_no_exista_etc_default(self):
-        vasakos._escribir_default_limine(self.raiz, self.UUID)
+        vasakos._escribir_default_limine(self.raiz, self.UUID, True)
         self.assertTrue((self.raiz / "etc" / "default" / "limine").is_file())
+
+    def test_con_btrfs_la_cmdline_lleva_el_subvolumen(self):
+        self.assertIn("rootflags=subvol=@", self._cmdline(True))
+
+    def test_sin_btrfs_la_cmdline_no_lleva_el_subvolumen(self):
+        linea = self._cmdline(False)
+        self.assertNotIn("rootflags", linea)
+        self.assertNotIn("subvol", linea)
+        self.assertIn(f"root=UUID={self.UUID} rw", linea)
+
+    def test_apparmor_y_splash_van_en_cualquier_sistema_de_archivos(self):
+        for es_btrfs in (True, False):
+            with self.subTest(es_btrfs=es_btrfs):
+                linea = self._cmdline(es_btrfs)
+                self.assertRegex(linea, r"lsm=[a-z,]*,apparmor(\s|\")")
+                self.assertTrue(vasakos._pide_apparmor(linea))
+                self.assertIn("quiet splash", linea)
+
+    # ── Tipo de sistema de archivos de la raíz ─────────────────────────────
+
+    def test_el_fs_sale_de_la_linea_de_la_raiz(self):
+        for fs in ("btrfs", "ext4", "xfs"):
+            with self.subTest(fs=fs):
+                self._escribir(
+                    "etc/fstab",
+                    "UUID=AAAA-BBBB /boot vfat rw 0 2\n"
+                    f"UUID={self.UUID} / {fs} rw,relatime 0 1\n"
+                    f"UUID={self.UUID} /home btrfs rw 0 0\n",
+                )
+                self.assertEqual(vasakos._fs_de_la_raiz(self.raiz), fs)
+
+    def test_sin_fstab_el_fs_es_none(self):
+        self.assertIsNone(vasakos._fs_de_la_raiz(self.raiz))
+
+    def test_sin_linea_de_raiz_el_fs_es_none(self):
+        self._escribir("etc/fstab", "UUID=AAAA-BBBB /boot vfat rw 0 2\n")
+        self.assertIsNone(vasakos._fs_de_la_raiz(self.raiz))
 
     # ── Hook de overlayfs ──────────────────────────────────────────────────
 
@@ -754,6 +797,40 @@ class LimineConInstantaneas(unittest.TestCase):
             self.inst.ordenes.index("limine-update"),
         )
         self.assertIn("MAX_SNAPSHOT_ENTRIES=3", self._default_limine())
+
+    def _destino_sin_btrfs(self, fs):
+        self._escribir("etc/fstab", f"UUID={self.UUID}\t/\t{fs}\trw,relatime\t0 1\n")
+        self._escribir("etc/mkinitcpio.conf", "HOOKS=(base udev block filesystems fsck)\n")
+
+    def test_con_btrfs_configurar_agrega_el_hook_y_habilita_la_sincronizacion(self):
+        self._destino_completo()
+        vasakos._configurar_limine(self.raiz, self.inst)
+        conf = (self.raiz / "etc/mkinitcpio.conf").read_text(encoding="utf-8")
+        self.assertIn("btrfs-overlayfs", conf)
+        self.assertIn("rootflags=subvol=@", self._default_limine())
+        self.assertIn("systemctl enable limine-snapper-sync.service", self.inst.ordenes)
+
+    def test_sin_btrfs_configurar_no_toca_lo_de_instantaneas(self):
+        for fs in ("ext4", "xfs"):
+            with self.subTest(fs=fs):
+                self.inst.ordenes.clear()
+                self._destino_sin_btrfs(fs)
+                vasakos._configurar_limine(self.raiz, self.inst)
+                conf = (self.raiz / "etc/mkinitcpio.conf").read_text(encoding="utf-8")
+                self.assertNotIn("overlayfs", conf)
+                self.assertFalse(
+                    any("limine-snapper-sync" in o for o in self.inst.ordenes)
+                )
+                # Lo que no depende del FS sí se hace.
+                self.assertNotIn("rootflags", self._default_limine())
+                self.assertIn("mkinitcpio -P", self.inst.ordenes)
+                self.assertIn("limine-update", self.inst.ordenes)
+
+    def test_sin_btrfs_configurar_igual_aplica_el_estilo(self):
+        self._destino_sin_btrfs("ext4")
+        conf = self._escribir("boot/limine.conf", "/Entrada uno\n")
+        vasakos._configurar_limine(self.raiz, self.inst)
+        self.assertTrue(conf.read_text(encoding="utf-8").startswith(vasakos.MARCA_INICIO))
 
     def test_sin_uuid_no_se_toca_nada_y_no_se_aborta(self):
         self._escribir("etc/fstab", "/dev/sda2 / ext4 rw 0 1\n")
