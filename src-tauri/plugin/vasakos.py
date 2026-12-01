@@ -628,6 +628,41 @@ MAX_SNAPSHOT_ENTRIES = 3
 # `--user`, así que una unidad de usuario no se encontraría.
 UNIDAD_SNAPPER_SYNC = "limine-snapper-sync.service"
 
+# ── Estilo visual del menú de Limine ────────────────────────────────────────
+#
+# Los colores salen del esquema `vasak-default` (modo oscuro) de
+# `vasak-desktop-settings/usr/share/schemes/vasak-default.json`. Se fijan acá como
+# constantes —en vez de leer el JSON del destino en tiempo de instalación— porque
+# son la identidad de la marca, no una preferencia del usuario. **Limine quiere el
+# hex SIN `#`.**
+#
+# Las claves de `limine.conf` son las **minúsculas** de Limine moderno (el formato
+# `limine.conf`, no el viejo `limine.cfg` en mayúscula). Si una no la toma la
+# versión de Limine instalada, se ve en una VM y se corrige acá: están todas
+# centralizadas. `term_palette` lleva los 8 colores ANSI (black..white) separados
+# por `;`.
+LIMINE_TERM_BACKGROUND = "1e1e2e"
+LIMINE_TERM_FOREGROUND = "cdd6f4"
+LIMINE_TERM_PALETTE = "181825;f38ba8;a6e3a1;f9e2af;89b4fa;eba0ac;89dceb;cdd6f4"
+LIMINE_BRANDING = "VasakOS"
+LIMINE_TIMEOUT = 5
+
+# El wallpaper por defecto que instala `vasakos-wallpapers` en el sistema (su
+# CMake lo deja en `/usr/share/backgrounds/vasakos/`). Se copia **desde el
+# destino**, no desde el instalador: no se agrega un asset nuevo.
+WALLPAPER_ORIGEN = "usr/share/backgrounds/vasakos/default.jpg"
+# A la raíz de la ESP; en `limine.conf`, `boot():` es el volumen del que arrancó
+# Limine. shortcut: el `.jpg` se deja tal cual y se asume que Limine moderno lo
+# decodifica; si en la VM el fondo sale negro, convertirlo acá a PNG/BMP (que
+# Limine soporta desde siempre) antes de copiarlo.
+WALLPAPER_EN_ESP = "vasak-wallpaper.jpg"
+
+# El `limine.conf` del destino (en la ESP montada en `/boot`), y las marcas que
+# acotan nuestro bloque para poder reescribirlo sin duplicarlo.
+LIMINE_CONF = "boot/limine.conf"
+MARCA_INICIO = "# >>> VasakOS (generado por el instalador; no editar) >>>"
+MARCA_FIN = "# <<< VasakOS <<<"
+
 
 def _uuid_de_la_raiz(destino):
     """El UUID de la partición raíz, leído del `fstab` que ya escribió archinstall.
@@ -732,6 +767,84 @@ def _agregar_hook_overlayfs(destino):
     registrar(f"hook de overlayfs agregado a mkinitcpio.conf: {nuevos[-1]}")
 
 
+def _copiar_wallpaper(destino):
+    """Copia el wallpaper por defecto del sistema a la raíz de la ESP.
+
+    Devuelve la ruta estilo `boot():/...` para `limine.conf`, o `None` si el
+    paquete `vasakos-wallpapers` no dejó el archivo en el destino —en cuyo caso
+    el menú queda con su fondo liso, que no es un error—.
+    """
+    origen = destino / WALLPAPER_ORIGEN
+    if not origen.is_file():
+        registrar(f"no está /{WALLPAPER_ORIGEN}: el menú de Limine queda sin fondo", "warn")
+        return None
+    try:
+        shutil.copyfile(origen, destino / "boot" / WALLPAPER_EN_ESP)
+    except OSError as error:
+        registrar(f"no se pudo copiar el wallpaper a la ESP: {error}", "warn")
+        return None
+    return f"boot():/{WALLPAPER_EN_ESP}"
+
+
+def _bloque_branding_limine(wallpaper=None):
+    """El bloque de configuración general de Limine con la identidad de VasakOS.
+
+    Acotado entre marcas para poder reescribirlo sin duplicarlo. La línea del
+    `wallpaper` sólo va si el archivo se copió: una ruta a un fondo que no está
+    deja el menú en negro.
+    """
+    lineas = [
+        MARCA_INICIO,
+        f"timeout: {LIMINE_TIMEOUT}",
+        f"interface_branding: {LIMINE_BRANDING}",
+        f"term_palette: {LIMINE_TERM_PALETTE}",
+        f"term_background: {LIMINE_TERM_BACKGROUND}",
+        f"term_foreground: {LIMINE_TERM_FOREGROUND}",
+    ]
+    if wallpaper:
+        lineas.append(f"wallpaper: {wallpaper}")
+    lineas.append(MARCA_FIN)
+    return "\n".join(lineas)
+
+
+def _conf_con_bloque(conf_texto, bloque):
+    """Pone `bloque` al tope de `conf_texto`, reemplazando el que hubiera.
+
+    Idempotente: si ya están las marcas, saca el bloque viejo —esté donde esté— y
+    pone el nuevo al tope; si no, lo antepone. Reaplicarlo da el mismo texto, así
+    que reinstalar sobre el mismo destino no va dejando bloques ni líneas en
+    blanco de más. Función pura para poder probarla sin tocar archivos.
+    """
+    inicio = conf_texto.find(MARCA_INICIO)
+    fin = conf_texto.find(MARCA_FIN, inicio) if inicio != -1 else -1
+    if inicio != -1 and fin != -1:
+        resto = conf_texto[:inicio] + conf_texto[fin + len(MARCA_FIN) :]
+    else:
+        resto = conf_texto
+    resto = resto.strip("\n")
+    return bloque + "\n\n" + resto + "\n" if resto else bloque + "\n"
+
+
+def _escribir_branding_limine(destino):
+    """Pone el estilo de VasakOS al tope de `limine.conf` del destino.
+
+    Corre **después** de `limine-update`, que es el que genera `limine.conf` con
+    las entradas. Por el README de limine-entry-tool esa herramienta gestiona sólo
+    las ENTRADAS, así que este bloque general al tope sobrevive a las
+    regeneraciones siguientes; conviene confirmarlo en una VM.
+    """
+    conf = destino / LIMINE_CONF
+    if not conf.is_file():
+        # `limine-update` tendría que haberlo creado; si no está, algo falló antes
+        # y poner sólo el estilo daría un menú sin entradas.
+        registrar(f"no está /{LIMINE_CONF}: no se aplica el estilo de VasakOS", "warn")
+        return
+    wallpaper = _copiar_wallpaper(destino)
+    bloque = _bloque_branding_limine(wallpaper)
+    conf.write_text(_conf_con_bloque(conf.read_text(encoding="utf-8"), bloque), encoding="utf-8")
+    registrar("estilo de VasakOS aplicado al menú de Limine")
+
+
 def _configurar_limine(destino, installation):
     """Configura Limine con instantáneas arrancables sobre el sistema instalado.
 
@@ -762,6 +875,9 @@ def _configurar_limine(destino, installation):
     # desde `/etc/default/limine`— y, por las dudas, el `limine-update` del hook.
     installation.arch_chroot("mkinitcpio -P")
     installation.arch_chroot("limine-update")
+    # Estilo de VasakOS al tope de `limine.conf`, ya con las entradas que generó
+    # `limine-update`.
+    _escribir_branding_limine(destino)
     # Mantiene el menú al día cuando snapper crea o borra instantáneas.
     installation.arch_chroot(f"systemctl enable {UNIDAD_SNAPPER_SYNC}")
     registrar("Limine configurado con instantáneas arrancables")
