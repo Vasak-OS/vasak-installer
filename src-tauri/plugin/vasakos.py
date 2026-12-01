@@ -664,27 +664,62 @@ MARCA_INICIO = "# >>> VasakOS (generado por el instalador; no editar) >>>"
 MARCA_FIN = "# <<< VasakOS <<<"
 
 
-def _uuid_de_la_raiz(destino):
-    """El UUID de la partición raíz, leído del `fstab` que ya escribió archinstall.
+# Dónde deja archinstall el `limine.conf` con el cmdline ya correcto —el que
+# computa `_get_kernel_params`: `cryptdevice=…:root root=/dev/mapper/root` en
+# LUKS, los de LVM, `resume=`, `root` real, `rootflags=subvol=@`, `rootfstype`—.
+# **No es `/boot/limine.conf`**: en UEFI va en el subdirectorio del binario
+# (`EFI/arch-limine/`) y en BIOS en `/boot/limine/`. Se prueban las dos; `removable`
+# va en `false`, así que no se usa `EFI/BOOT/`.
+LIMINE_CONF_ARCHINSTALL = (
+    "boot/EFI/arch-limine/limine.conf",
+    "boot/limine/limine.conf",
+)
 
-    Se lee del `fstab` y no con `blkid` porque es el dato que archinstall acaba
-    de escribir para esta misma instalación —la línea cuyo punto de montaje es
-    `/`—: es puro texto, no hace falta un subproceso y se puede probar sin un
-    disco. `genfstab()` ya corrió cuando este gancho se ejecuta (ver
-    `on_genfstab`). Con btrfs todas las líneas comparten el mismo UUID; la de `/`
-    es la del subvolumen `@`, que es la que queremos.
+
+def _cmdline_base_de_archinstall(destino):
+    """El cmdline que archinstall ya computó, leído de **su** `limine.conf`.
+
+    Es la fuente de verdad del `cryptdevice`, el `root` real, los parámetros de
+    LVM y el `resume`: reconstruirlos a mano —como hacía la versión anterior con
+    `root=UUID=<fstab>`— **tira** esos parámetros, y como `KERNEL_CMDLINE[default]`
+    reemplaza el cmdline, una instalación cifrada o LVM queda sin poder
+    desencriptar/montar la raíz, o sea sin arrancar.
+
+    `add_bootloader()` corre antes que `genfstab()` en archinstall, así que cuando
+    este gancho se ejecuta el archivo ya está. Se toma el primer `cmdline:` (la
+    entrada por defecto). `None` si no se encontró ninguno.
     """
-    fstab = destino / "etc" / "fstab"
-    try:
-        texto = fstab.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    for linea in texto.splitlines():
-        campos = linea.split()
-        # fuente, punto de montaje, tipo, opciones, dump, pass
-        if len(campos) >= 2 and campos[1] == "/" and campos[0].startswith("UUID="):
-            return campos[0][len("UUID=") :]
+    for relativo in LIMINE_CONF_ARCHINSTALL:
+        try:
+            texto = (destino / relativo).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for linea in texto.splitlines():
+            despojada = linea.strip()
+            if despojada.startswith("cmdline:"):
+                return despojada[len("cmdline:") :].strip()
     return None
+
+
+def _cmdline_con_extras(base, es_btrfs):
+    """Al cmdline base de archinstall le agrega lo nuestro sin pisar lo suyo.
+
+    `lsm=…,apparmor` va **siempre** y al final (en el cmdline del kernel gana el
+    último `lsm=`); es lo que mantiene AppArmor, que con GRUB venía de un drop-in
+    que Limine no lee. `quiet`/`splash` y —en btrfs— `rootflags=subvol=@` se
+    agregan **sólo si faltan**: archinstall ya suele traer el `rootflags`, el
+    `root` real y el `cryptdevice`, que es justo lo que no hay que duplicar ni
+    reconstruir. Función pura para poder probarla.
+    """
+    tokens = base.split()
+    extra = []
+    if es_btrfs and "rootflags=subvol=@" not in tokens:
+        extra.append("rootflags=subvol=@")
+    for opcion in ("quiet", "splash"):
+        if opcion not in tokens:
+            extra.append(opcion)
+    lsm = "lsm=landlock,lockdown,yama,integrity,bpf,apparmor"
+    return " ".join(tokens + extra + [lsm])
 
 
 def _fs_de_la_raiz(destino):
@@ -706,30 +741,40 @@ def _fs_de_la_raiz(destino):
     return None
 
 
-def _escribir_default_limine(destino, uuid, es_btrfs):
-    """Escribe `/etc/default/limine` con la línea de comandos y el orden del menú.
+def _escribir_default_limine(destino, es_btrfs):
+    """Escribe `/etc/default/limine` **heredando** el cmdline de archinstall.
 
-    `KERNEL_CMDLINE[default]` lleva la raíz por UUID. `rootflags=subvol=@` va
-    **sólo con btrfs**, que es donde la raíz vive en el subvolumen `@`: en ext4 o
-    xfs no hay subvolúmenes y `subvol=` hace que el montaje de la raíz falle, o
-    sea un sistema que no arranca. `FIND_BOOTLOADERS=yes` es lo que detecta
-    Windows y otros Linux —el reemplazo del `os-prober` de GRUB— y `BOOT_ORDER`
-    pone a VasakOS primero y deja las instantáneas al final.
+    El cmdline **no se reconstruye**: se parte del que ya computó archinstall (con
+    `cryptdevice`/LVM/`resume`/`root` real) y sólo se le agrega lo nuestro —el
+    `lsm` de AppArmor, y `quiet splash`/`rootflags=subvol=@` si faltan—. Reconstruir
+    `root=UUID=<fstab>` dejaba sin arrancar las instalaciones cifradas y LVM.
 
-    El `lsm=` y `quiet splash` van **siempre**, en todos los sistemas de
-    archivos. El `lsm=` va literal y con `apparmor` **al final** de la lista: es
-    lo que antes metía el drop-in de GRUB de `vasak-desktop-settings`, que sólo
-    lee GRUB, y `lsm=` reemplaza la lista entera, no agrega. Sin esto el sistema
-    instalado arrancaría sin AppArmor. Es lo que después comprueba
-    `_verificar_apparmor_en_el_arranque` leyendo `limine.conf`.
+    Si no se encuentra ese cmdline base, se cae a `+=`, que **sólo agrega** lo
+    nuestro a lo que detecte limine-entry-tool, sin pisar nada —nunca se escribe un
+    `root=`/`cryptdevice` a mano—. El `lsm` de AppArmor queda en los dos caminos.
+
+    `FIND_BOOTLOADERS=yes` detecta Windows y otros Linux (reemplaza al `os-prober`
+    de GRUB) y `BOOT_ORDER` pone a VasakOS primero y deja las instantáneas al final.
     """
     lsm = "lsm=landlock,lockdown,yama,integrity,bpf,apparmor"
-    raiz = f"root=UUID={uuid} rw rootflags=subvol=@" if es_btrfs else f"root=UUID={uuid} rw"
-    cmdline = f"{raiz} {lsm} quiet splash"
+    base = _cmdline_base_de_archinstall(destino)
+    if base is not None:
+        cmdline_line = f'KERNEL_CMDLINE[default]="{_cmdline_con_extras(base, es_btrfs)}"'
+    else:
+        # shortcut: no se encontró el limine.conf de archinstall; se usa `+=` para
+        # no pisar un cmdline que no conocemos (cryptdevice/LVM). Depende de que
+        # limine-entry-tool herede bien el cmdline base en el chroot: confirmar en VM.
+        registrar(
+            "no se encontró el cmdline de archinstall: se agrega lo de VasakOS con "
+            "«+=» sin pisar el base",
+            "warn",
+        )
+        agregados = (["rootflags=subvol=@"] if es_btrfs else []) + ["quiet", "splash", lsm]
+        cmdline_line = f'KERNEL_CMDLINE[default]+=" {" ".join(agregados)}"'
     lineas = [
         "# Escrito por el instalador de VasakOS.",
         'ESP_PATH="/boot"',
-        f'KERNEL_CMDLINE[default]="{cmdline}"',
+        cmdline_line,
         "FIND_BOOTLOADERS=yes",
         'BOOT_ORDER="VasakOS, *, Windows Boot Manager, Snapshots"',
         # De limine-snapper-sync. Va acá porque /etc/default/limine pisa a
@@ -887,18 +932,9 @@ def _configurar_limine(destino, installation):
     Si falla no se aborta: el sistema arranca igual con el menú básico que dejó
     archinstall.
     """
-    uuid = _uuid_de_la_raiz(destino)
-    if uuid is None:
-        registrar(
-            "no se pudo leer el UUID de la raíz del fstab: Limine queda con su "
-            "configuración básica",
-            "warn",
-        )
-        return
-
     es_btrfs = _fs_de_la_raiz(destino) == "btrfs"
 
-    _escribir_default_limine(destino, uuid, es_btrfs)
+    _escribir_default_limine(destino, es_btrfs)
     # El hook de overlayfs sólo sirve para arrancar una instantánea, y eso es
     # btrfs. En ext4/xfs no se toca el initramfs más que para regenerarlo.
     if es_btrfs:
