@@ -589,18 +589,25 @@ class ConfiguracionDeLasCuentas(unittest.TestCase):
         vasakos._sembrar_skel(self.raiz)  # no levanta
 
 
-class NombreEnElMenuDeArranque(unittest.TestCase):
-    """Que el menú de arranque diga VasakOS y no Arch.
+class LimineConInstantaneas(unittest.TestCase):
+    """Que el sistema instalado arranque con Limine y con instantáneas en el menú.
 
-    El paquete `grub` trae /etc/default/grub con `GRUB_DISTRIBUTOR="Arch"`, y ese
-    valor le gana a os-release y a lsb_release porque `10_linux` sólo los consulta
-    cuando está vacío. El drop-in de vasak-desktop-settings lo corrige, pero llega
-    **después** de que archinstall genere grub.cfg —bootloader en `guided.py:118`,
-    paquetes en la 146— así que el primer menú se arma sin él.
+    archinstall deja una `limine.conf` estática. El menú de instantáneas, el hook
+    de overlayfs y la línea de comandos con AppArmor los arma el plugin a partir
+    de `/etc/default/limine`; si algo de eso falta, el sistema arranca igual y
+    nadie se entera de que no hay instantáneas ni AppArmor.
     """
 
+    UUID = "1b2c3d4e-0000-4000-8000-aabbccddeeff"
+    FSTAB = (
+        "# Static information about the file systems\n"
+        f"UUID={UUID}\t/\tbtrfs\trw,relatime,subvol=/@\t0 0\n"
+        f"UUID={UUID}\t/home\tbtrfs\trw,relatime,subvol=/@home\t0 0\n"
+        "UUID=AAAA-BBBB\t/boot\tvfat\trw\t0 2\n"
+    )
+
     class Falsa:
-        """Lo mínimo de `installation` que usa `_rehacer_grub`."""
+        """Lo mínimo de `installation` que usa `_configurar_limine`."""
 
         def __init__(self):
             self.ordenes = []
@@ -609,7 +616,7 @@ class NombreEnElMenuDeArranque(unittest.TestCase):
             self.ordenes.append(orden)
 
     def setUp(self):
-        self.raiz = Path(tempfile.mkdtemp(prefix="vsk-grub-"))
+        self.raiz = Path(tempfile.mkdtemp(prefix="vsk-limine-"))
         self.eventos_previos = vasakos.RUTA_EVENTOS
         vasakos.RUTA_EVENTOS = None
         self.inst = self.Falsa()
@@ -618,48 +625,154 @@ class NombreEnElMenuDeArranque(unittest.TestCase):
         vasakos.RUTA_EVENTOS = self.eventos_previos
         shutil.rmtree(self.raiz, ignore_errors=True)
 
-    def _con_dropin(self):
-        d = self.raiz / vasakos.DROPIN_GRUB
-        d.parent.mkdir(parents=True, exist_ok=True)
-        d.write_text('GRUB_DISTRIBUTOR="VasakOS"\n', encoding="utf-8")
+    def _escribir(self, relativo, contenido):
+        ruta = self.raiz / relativo
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        ruta.write_text(contenido, encoding="utf-8")
+        return ruta
 
-    def _con_grub(self):
-        (self.raiz / "boot" / "grub").mkdir(parents=True, exist_ok=True)
+    def _default_limine(self):
+        return (self.raiz / vasakos.ARCHIVO_LIMINE).read_text(encoding="utf-8")
 
-    def test_con_el_dropin_puesto_se_regenera(self):
-        self._con_dropin()
-        self._con_grub()
+    # ── UUID de la raíz ────────────────────────────────────────────────────
 
-        vasakos._rehacer_grub(self.raiz, self.inst)
+    def test_el_uuid_sale_de_la_linea_de_la_raiz(self):
+        self._escribir("etc/fstab", self.FSTAB)
+        self.assertEqual(vasakos._uuid_de_la_raiz(self.raiz), self.UUID)
 
-        self.assertEqual(self.inst.ordenes, ["grub-mkconfig -o /boot/grub/grub.cfg"])
+    def test_el_uuid_no_se_confunde_con_otro_punto_de_montaje(self):
+        # El ESP va primero y tiene otro UUID: tiene que ganar la línea de `/`.
+        self._escribir(
+            "etc/fstab",
+            "UUID=AAAA-BBBB /boot vfat rw 0 2\n"
+            f"UUID={self.UUID} / btrfs subvol=/@ 0 0\n",
+        )
+        self.assertEqual(vasakos._uuid_de_la_raiz(self.raiz), self.UUID)
 
-    def test_sin_el_dropin_no_se_regenera(self):
-        # Regenerar sin el drop-in no cambia nada: el menú saldría igual con el
-        # nombre de Arch. Lo que importa es que quede avisado, porque significa
-        # que vasak-desktop-settings no se instaló.
-        self._con_grub()
+    def test_una_raiz_que_no_es_uuid_devuelve_none(self):
+        self._escribir("etc/fstab", "/dev/sda2 / ext4 rw 0 1\nLABEL=x /home ext4 rw 0 2\n")
+        self.assertIsNone(vasakos._uuid_de_la_raiz(self.raiz))
 
-        vasakos._rehacer_grub(self.raiz, self.inst)
+    def test_sin_fstab_el_uuid_es_none(self):
+        self.assertIsNone(vasakos._uuid_de_la_raiz(self.raiz))
+
+    # ── /etc/default/limine ────────────────────────────────────────────────
+
+    def test_default_limine_lleva_las_cinco_claves(self):
+        vasakos._escribir_default_limine(self.raiz, self.UUID)
+        texto = self._default_limine()
+        for clave in (
+            'ESP_PATH="/boot"',
+            "KERNEL_CMDLINE[default]=",
+            "FIND_BOOTLOADERS=yes",
+            'BOOT_ORDER="VasakOS, *, Windows Boot Manager, Snapshots"',
+            "MAX_SNAPSHOT_ENTRIES=3",
+        ):
+            self.assertIn(clave, texto)
+
+    def test_la_cmdline_monta_el_subvolumen_y_enciende_apparmor(self):
+        vasakos._escribir_default_limine(self.raiz, self.UUID)
+        linea = next(
+            l for l in self._default_limine().splitlines() if l.startswith("KERNEL_CMDLINE")
+        )
+        self.assertIn(f"root=UUID={self.UUID}", linea)
+        self.assertIn("rootflags=subvol=@", linea)
+        # `lsm=` reemplaza la lista entera: apparmor tiene que ir adentro, al final.
+        self.assertRegex(linea, r"lsm=[a-z,]*,apparmor(\s|\")")
+        self.assertTrue(vasakos._pide_apparmor(linea))
+
+    def test_se_escribe_donde_lee_limine_aunque_no_exista_etc_default(self):
+        vasakos._escribir_default_limine(self.raiz, self.UUID)
+        self.assertTrue((self.raiz / "etc" / "default" / "limine").is_file())
+
+    # ── Hook de overlayfs ──────────────────────────────────────────────────
+
+    def test_el_hook_va_justo_despues_de_filesystems(self):
+        hooks = "base udev autodetect modconf block filesystems fsck".split()
+        self.assertEqual(
+            vasakos._hooks_con_overlayfs(hooks),
+            "base udev autodetect modconf block filesystems btrfs-overlayfs fsck".split(),
+        )
+
+    def test_con_hooks_de_systemd_va_la_variante_sd(self):
+        hooks = "base systemd autodetect modconf block filesystems fsck".split()
+        self.assertEqual(
+            vasakos._hooks_con_overlayfs(hooks),
+            "base systemd autodetect modconf block filesystems "
+            "sd-btrfs-overlayfs fsck".split(),
+        )
+        # Un `sd-*` suelto también marca el estilo systemd.
+        con_sd = "base sd-vconsole block filesystems".split()
+        self.assertIn("sd-btrfs-overlayfs", vasakos._hooks_con_overlayfs(con_sd))
+
+    def test_el_hook_no_se_duplica(self):
+        hooks = "base udev filesystems btrfs-overlayfs fsck".split()
+        self.assertIsNone(vasakos._hooks_con_overlayfs(hooks))
+        sd = "base systemd filesystems sd-btrfs-overlayfs fsck".split()
+        self.assertIsNone(vasakos._hooks_con_overlayfs(sd))
+
+    def test_sin_filesystems_el_hook_va_al_final(self):
+        hooks = "base udev block".split()
+        self.assertEqual(
+            vasakos._hooks_con_overlayfs(hooks), "base udev block btrfs-overlayfs".split()
+        )
+
+    def test_no_se_modifica_la_lista_de_entrada(self):
+        hooks = ["base", "filesystems"]
+        vasakos._hooks_con_overlayfs(hooks)
+        self.assertEqual(hooks, ["base", "filesystems"])
+
+    def test_el_hook_se_escribe_en_mkinitcpio_conf(self):
+        self._escribir(
+            "etc/mkinitcpio.conf",
+            "MODULES=()\nHOOKS=(base udev block filesystems fsck)\nCOMPRESSION=zstd\n",
+        )
+        vasakos._agregar_hook_overlayfs(self.raiz)
+        texto = (self.raiz / "etc" / "mkinitcpio.conf").read_text(encoding="utf-8")
+        self.assertIn("HOOKS=(base udev block filesystems btrfs-overlayfs fsck)", texto)
+        self.assertIn("COMPRESSION=zstd", texto)
+
+    # ── El ajuste entero ───────────────────────────────────────────────────
+
+    def _destino_completo(self):
+        self._escribir("etc/fstab", self.FSTAB)
+        self._escribir(
+            "etc/mkinitcpio.conf", "HOOKS=(base udev block filesystems fsck)\n"
+        )
+
+    def test_configurar_regenera_y_habilita_la_sincronizacion(self):
+        self._destino_completo()
+
+        vasakos._configurar_limine(self.raiz, self.inst)
+
+        self.assertIn("systemctl enable limine-snapper-sync.service", self.inst.ordenes)
+        self.assertIn("mkinitcpio -P", self.inst.ordenes)
+        self.assertIn("limine-update", self.inst.ordenes)
+        # El initramfs se regenera con el hook ya puesto, no antes.
+        self.assertLess(
+            self.inst.ordenes.index("mkinitcpio -P"),
+            self.inst.ordenes.index("limine-update"),
+        )
+        self.assertIn("MAX_SNAPSHOT_ENTRIES=3", self._default_limine())
+
+    def test_sin_uuid_no_se_toca_nada_y_no_se_aborta(self):
+        self._escribir("etc/fstab", "/dev/sda2 / ext4 rw 0 1\n")
+
+        vasakos._configurar_limine(self.raiz, self.inst)
 
         self.assertEqual(self.inst.ordenes, [])
-
-    def test_sin_grub_no_se_intenta(self):
-        # Otro gestor de arranque, o el directorio no quedó donde se espera.
-        self._con_dropin()
-
-        vasakos._rehacer_grub(self.raiz, self.inst)
-
-        self.assertEqual(self.inst.ordenes, [])
+        self.assertFalse((self.raiz / vasakos.ARCHIVO_LIMINE).exists())
 
     def test_esta_en_el_flujo_de_los_ajustes(self):
         import inspect
 
         fuente = inspect.getsource(vasakos._aplicar_ajustes)
-        self.assertIn(
-            "_rehacer_grub",
-            fuente,
-            "_rehacer_grub no está en la lista de ajustes",
+        self.assertIn("_configurar_limine", fuente)
+        self.assertNotIn("_rehacer_grub", fuente)
+        # Antes de la comprobación de AppArmor, que lee la `limine.conf`.
+        self.assertLess(
+            fuente.index("_configurar_limine"),
+            fuente.index("_verificar_apparmor_en_el_arranque"),
         )
 
 
@@ -821,6 +934,18 @@ class ApparmorEnElArranque(unittest.TestCase):
         ruta.parent.mkdir(parents=True, exist_ok=True)
         ruta.write_text(contenido, encoding="utf-8")
         return ruta
+
+    def test_con_limine_lo_encuentra(self):
+        self._escribir(
+            "boot/limine.conf",
+            f"/VasakOS\n    protocol: linux\n    cmdline: root=UUID=x rw {self.LSM}\n",
+        )
+        vasakos._verificar_apparmor_en_el_arranque(self.raiz)
+
+    def test_limine_sin_apparmor_avisa(self):
+        self._escribir("boot/limine.conf", "/VasakOS\n    cmdline: root=UUID=x rw quiet\n")
+        with self.assertRaises(vasakos.ApparmorSinActivar):
+            vasakos._verificar_apparmor_en_el_arranque(self.raiz)
 
     def test_con_grub_lo_encuentra(self):
         self._escribir(

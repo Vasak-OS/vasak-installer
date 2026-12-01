@@ -779,6 +779,30 @@ zsh";
         }
     }
 
+    /// El cargador es Limine, con la `L` en mayúscula que archinstall espera,
+    /// y las instantáneas siguen pidiéndose a snapper. Con GRUB no hay menú de
+    /// instantáneas arrancables.
+    #[test]
+    fn el_json_pide_limine_y_no_grub() {
+        let c = config(false);
+        assert_eq!(c["bootloader_config"]["bootloader"], "Limine");
+        assert_eq!(c["bootloader_config"]["uki"], false);
+        assert_eq!(
+            c["disk_config"]["btrfs_options"]["snapshot_config"]["type"],
+            "Snapper"
+        );
+    }
+
+    /// Los paquetes que arman el menú de instantáneas tienen que viajar en la
+    /// base, o el plugin configura algo que no está instalado.
+    #[test]
+    fn la_base_trae_los_paquetes_de_limine() {
+        let paquetes = leer_paquetes(include_str!("../paquetes.txt"));
+        for p in ["limine", "limine-mkinitcpio-hook", "limine-snapper-sync"] {
+            assert!(paquetes.iter().any(|x| x == p), "falta {p} en paquetes.txt");
+        }
+    }
+
     #[test]
     fn en_bios_el_json_no_marca_ninguna_esp() {
         // `esp` en un disco que arranca por BIOS marca una partición de sistema

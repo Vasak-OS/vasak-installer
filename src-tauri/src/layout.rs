@@ -43,7 +43,6 @@ const INICIO_MIB: u64 = 1;
 /// espacio en `/boot` deja un sistema que no arranca.
 const ARRANQUE_MIB: u64 = 2048;
 
-
 /// Lo que se deja libre al final del disco.
 ///
 /// La cabecera GPT **secundaria** y su copia de la tabla van en los últimos
@@ -1629,6 +1628,59 @@ mod tests {
         assert_eq!(esp.ruta, None);
         assert_eq!(esp.tamano_mib, ARRANQUE_MIB);
         assert!(plan.a_destruir(&disco).is_empty());
+    }
+
+    /// **El ESP que se crea mide 2 GiB.**
+    ///
+    /// Con Limine, `/boot` guarda además los kernels de cada instantánea
+    /// arrancable: con 1 GiB se llena. La constante y lo que de verdad sale en
+    /// el plan tienen que decir lo mismo.
+    #[test]
+    fn el_esp_que_se_crea_mide_dos_gib() {
+        assert_eq!(ARRANQUE_MIB, 2048);
+
+        let disco = disco_con_windows(500, 100);
+        let plan =
+            planificar_junto_a(&disco, Firmware::Uefi, SistemaArchivos::Btrfs, false).unwrap();
+        let esp = plan.particiones.iter().find(|p| p.rol == Rol::Esp).unwrap();
+        assert_eq!(esp.accion, Accion::Crear);
+        assert_eq!(esp.tamano_mib, 2048);
+
+        let borrado = disco_de(256);
+        let plan =
+            planificar_borrando(&borrado, Firmware::Uefi, SistemaArchivos::Btrfs, false).unwrap();
+        let esp = plan.particiones.iter().find(|p| p.rol == Rol::Esp).unwrap();
+        assert_eq!(esp.tamano_mib, 2048);
+    }
+
+    /// Un hueco que alcanzaba para el ESP de 1 GiB ya no alcanza para el de
+    /// 2 GiB: se tiene que fallar en vez de crear uno más chico.
+    #[test]
+    fn un_hueco_de_un_gib_ya_no_alcanza_para_crear_el_esp() {
+        let hueco = Hueco {
+            inicio_mib: 1,
+            tamano_mib: 1024,
+        };
+        assert!(crear_esp(hueco).is_err());
+        let hueco = Hueco {
+            inicio_mib: 1,
+            tamano_mib: 2048,
+        };
+        assert!(crear_esp(hueco).is_ok());
+    }
+
+    /// El piso de reuso no sube con el ESP nuevo: uno ajeno de 512 o 1024 MiB
+    /// se sigue conservando, no se rechaza ni se hace otro.
+    #[test]
+    fn un_esp_ajeno_de_512_o_1024_mib_se_sigue_reusando() {
+        for esp_mib in [512, 1024] {
+            let disco = disco_con_windows(500, esp_mib);
+            let plan =
+                planificar_junto_a(&disco, Firmware::Uefi, SistemaArchivos::Btrfs, false).unwrap();
+            let esp = plan.particiones.iter().find(|p| p.rol == Rol::Esp).unwrap();
+            assert_eq!(esp.accion, Accion::Conservar, "ESP de {esp_mib} MiB");
+            assert_eq!(esp.ruta.as_deref(), Some("/dev/sda1"));
+        }
     }
 
     /// **Instalar sobre una partición formatea ésa y sólo ésa.**
