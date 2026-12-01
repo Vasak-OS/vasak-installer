@@ -776,6 +776,158 @@ class LimineConInstantaneas(unittest.TestCase):
         )
 
 
+class EstiloDeLimine(unittest.TestCase):
+    """El menú de Limine con la identidad de VasakOS.
+
+    El bloque va al tope de `limine.conf`, acotado entre marcas, y se reescribe
+    sin duplicarse. Si el estilo se pierde, el menú arranca con los colores de
+    fábrica y nadie se entera.
+    """
+
+    ENTRADAS = "/Entrada uno\n    protocol: linux\n\n/Entrada dos\n    protocol: linux\n"
+
+    def setUp(self):
+        self.raiz = Path(tempfile.mkdtemp(prefix="vsk-estilo-"))
+        self.eventos_previos = vasakos.RUTA_EVENTOS
+        vasakos.RUTA_EVENTOS = None
+        (self.raiz / "boot").mkdir()
+
+    def tearDown(self):
+        vasakos.RUTA_EVENTOS = self.eventos_previos
+        shutil.rmtree(self.raiz, ignore_errors=True)
+
+    def _wallpaper_origen(self, contenido=b"jpgdata"):
+        origen = self.raiz / "usr/share/backgrounds/vasakos/default.jpg"
+        origen.parent.mkdir(parents=True)
+        origen.write_bytes(contenido)
+
+    # ── El bloque ──────────────────────────────────────────────────────────
+
+    def test_el_bloque_lleva_los_valores_de_la_identidad_sin_almohadilla(self):
+        bloque = vasakos._bloque_branding_limine()
+
+        lineas = bloque.splitlines()
+        self.assertIn("term_background: 1e1e2e", lineas)
+        self.assertIn("term_foreground: cdd6f4", lineas)
+        self.assertIn(
+            "term_palette: 181825;f38ba8;a6e3a1;f9e2af;89b4fa;eba0ac;89dceb;cdd6f4",
+            lineas,
+        )
+        self.assertIn("interface_branding: VasakOS", lineas)
+        self.assertIn("timeout: 5", lineas)
+        self.assertNotIn("#1e1e2e", bloque)
+        self.assertEqual(lineas[0], vasakos.MARCA_INICIO)
+        self.assertEqual(lineas[-1], vasakos.MARCA_FIN)
+
+    def test_sin_wallpaper_el_bloque_no_apunta_a_un_fondo(self):
+        self.assertNotIn("wallpaper:", vasakos._bloque_branding_limine())
+        self.assertNotIn("wallpaper:", vasakos._bloque_branding_limine(None))
+
+    def test_con_wallpaper_el_bloque_lo_declara(self):
+        bloque = vasakos._bloque_branding_limine("boot():/vasak-wallpaper.jpg")
+
+        self.assertIn("wallpaper: boot():/vasak-wallpaper.jpg", bloque.splitlines())
+
+    # ── Poner el bloque al tope ────────────────────────────────────────────
+
+    def test_el_bloque_queda_al_tope_y_las_entradas_se_conservan(self):
+        bloque = vasakos._bloque_branding_limine()
+
+        texto = vasakos._conf_con_bloque(self.ENTRADAS, bloque)
+
+        self.assertTrue(texto.startswith(vasakos.MARCA_INICIO))
+        self.assertIn(self.ENTRADAS.strip("\n"), texto)
+        self.assertLess(texto.index(vasakos.MARCA_FIN), texto.index("/Entrada uno"))
+
+    def test_reaplicar_el_bloque_no_cambia_el_texto_ni_lo_duplica(self):
+        bloque = vasakos._bloque_branding_limine("boot():/vasak-wallpaper.jpg")
+
+        una = vasakos._conf_con_bloque(self.ENTRADAS, bloque)
+        tres = vasakos._conf_con_bloque(
+            vasakos._conf_con_bloque(una, bloque), bloque
+        )
+
+        self.assertEqual(una, tres)
+        self.assertEqual(tres.count(vasakos.MARCA_INICIO), 1)
+        self.assertEqual(tres.count("/Entrada uno"), 1)
+
+    def test_un_bloque_viejo_en_otra_posicion_se_reemplaza(self):
+        viejo = vasakos._bloque_branding_limine("boot():/otro.jpg")
+        # El bloque viejo quedó en el medio, entre dos entradas.
+        medio = f"/Entrada uno\n    protocol: linux\n\n{viejo}\n\n/Entrada dos\n"
+        nuevo = vasakos._bloque_branding_limine()
+
+        texto = vasakos._conf_con_bloque(medio, nuevo)
+
+        self.assertTrue(texto.startswith(vasakos.MARCA_INICIO))
+        self.assertEqual(texto.count(vasakos.MARCA_INICIO), 1)
+        self.assertNotIn("otro.jpg", texto)
+        self.assertIn("/Entrada uno", texto)
+        self.assertIn("/Entrada dos", texto)
+
+    # ── El wallpaper ───────────────────────────────────────────────────────
+
+    def test_con_el_origen_se_copia_a_la_esp_y_devuelve_la_ruta_de_limine(self):
+        self._wallpaper_origen(b"jpgdata")
+
+        ruta = vasakos._copiar_wallpaper(self.raiz)
+
+        self.assertEqual(ruta, "boot():/vasak-wallpaper.jpg")
+        self.assertEqual((self.raiz / "boot/vasak-wallpaper.jpg").read_bytes(), b"jpgdata")
+
+    def test_sin_el_origen_devuelve_none_y_no_rompe(self):
+        self.assertIsNone(vasakos._copiar_wallpaper(self.raiz))
+        self.assertFalse((self.raiz / "boot/vasak-wallpaper.jpg").exists())
+
+    # ── Escribirlo en limine.conf ──────────────────────────────────────────
+
+    def test_sin_limine_conf_no_se_toca_nada(self):
+        self._wallpaper_origen()
+
+        vasakos._escribir_branding_limine(self.raiz)
+
+        self.assertFalse((self.raiz / "boot/limine.conf").exists())
+        self.assertFalse((self.raiz / "boot/vasak-wallpaper.jpg").exists())
+
+    def test_con_limine_conf_el_bloque_va_al_tope_con_el_wallpaper(self):
+        self._wallpaper_origen()
+        conf = self.raiz / "boot/limine.conf"
+        conf.write_text(self.ENTRADAS, encoding="utf-8")
+
+        vasakos._escribir_branding_limine(self.raiz)
+        vasakos._escribir_branding_limine(self.raiz)
+
+        texto = conf.read_text(encoding="utf-8")
+        self.assertTrue(texto.startswith(vasakos.MARCA_INICIO))
+        self.assertIn("wallpaper: boot():/vasak-wallpaper.jpg", texto)
+        self.assertIn("/Entrada dos", texto)
+        self.assertEqual(texto.count(vasakos.MARCA_INICIO), 1)
+
+    def test_configurar_aplica_el_estilo_despues_de_limine_update(self):
+        uuid = "1b2c3d4e-0000-4000-8000-aabbccddeeff"
+        (self.raiz / "etc").mkdir()
+        (self.raiz / "etc/fstab").write_text(
+            f"UUID={uuid}\t/\tbtrfs\trw,subvol=/@\t0 0\n", encoding="utf-8"
+        )
+        (self.raiz / "etc/mkinitcpio.conf").write_text(
+            "HOOKS=(base udev block filesystems fsck)\n", encoding="utf-8"
+        )
+        conf = self.raiz / "boot/limine.conf"
+        entradas = self.ENTRADAS
+
+        class Falsa:
+            # `limine-update` regenera `limine.conf` pisando lo que hubiera.
+            def arch_chroot(self, orden):
+                if orden == "limine-update":
+                    conf.write_text(entradas, encoding="utf-8")
+
+        vasakos._configurar_limine(self.raiz, Falsa())
+
+        texto = conf.read_text(encoding="utf-8")
+        self.assertTrue(texto.startswith(vasakos.MARCA_INICIO))
+        self.assertIn("/Entrada uno", texto)
+
+
 class ContratoConArchinstall(unittest.TestCase):
     """Que archinstall pueda cargar el plugin y llamar sus ganchos.
 
