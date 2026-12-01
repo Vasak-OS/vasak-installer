@@ -321,11 +321,14 @@ pub fn configuracion(
     // Instantáneas: se las pedimos a archinstall en vez de armarlas después.
     //
     // `setup_btrfs_snapshot` instala snapper, le crea las configuraciones de
-    // `root` y `home`, prende sus temporizadores, y —porque el cargador es
-    // GRUB— instala y configura además `grub-btrfs` y `grub-btrfsd`, que son
-    // los que ponen las instantáneas en el menú de arranque. Todo eso ya está
-    // escrito y probado ahí; hacerlo por nuestra cuenta sería mantener una
-    // segunda copia peor.
+    // `root` y `home` y prende sus temporizadores. Lo de `snap-pac` —una
+    // instantánea antes y otra después de cada transacción de pacman— viene con
+    // snapper. Lo que ya **no** hace con Limine es poner las instantáneas en el
+    // menú de arranque: `grub-btrfs`/`grub-btrfsd` sólo los instala con GRUB.
+    // Ese menú lo arma `limine-snapper-sync` desde el plugin de
+    // post-instalación (`vasakos.py`). El resto ya está escrito y probado en
+    // archinstall; hacerlo por nuestra cuenta sería mantener una segunda copia
+    // peor.
     //
     // Sólo se activa si hay un subvolumen `@` montado en `/`
     // (`has_default_btrfs_vols`), así que la condición de acá es la misma que
@@ -341,7 +344,8 @@ pub fn configuracion(
         disk_config["btrfs_options"] = json!({
             // «Snapper» y no «Timeshift»: es el que se integra con pacman a
             // través de `snap-pac` —una instantánea antes y otra después de
-            // cada transacción— y el que `grub-btrfs` lee sin configurar nada.
+            // cada transacción— y el que `limine-snapper-sync` lee para armar
+            // el menú de instantáneas de Limine sin configurar nada.
             "snapshot_config": { "type": "Snapper" },
         });
     }
@@ -379,11 +383,16 @@ pub fn configuracion(
         "disk_config": disk_config,
 
         "bootloader_config": {
-            // GRUB y no systemd-boot, que es el que trae archinstall por
-            // defecto: GRUB es el que venía usando la configuración de
-            // calamares, es el único de los dos que arranca en BIOS, y es el
-            // que detecta otros sistemas con os-prober.
-            "bootloader": "Grub",
+            // Limine y no systemd-boot ni GRUB. Limine arranca en BIOS igual
+            // que GRUB —lo que descartaba a systemd-boot— y es el que tiene
+            // instantáneas arrancables desde el menú. archinstall instala el
+            // binario, lo copia a la ESP y crea la entrada EFI/BIOS; el menú de
+            // instantáneas, el hook de overlayfs y la detección de otros
+            // sistemas los arma el plugin de post-instalación (`vasakos.py`)
+            // con `limine-mkinitcpio-hook` y `limine-snapper-sync`, y la
+            // detección de otros SO la da `FIND_BOOTLOADERS=yes` en vez del
+            // `os-prober` de GRUB.
+            "bootloader": "Limine",
             "uki": false,
             "removable": false,
         },
@@ -635,9 +644,9 @@ zsh";
         }
         // Lo que no puede faltar. `vasakos-desktop` es el escritorio entero:
         // arrastra por dependencia `vasak-desktop`, `vasak-session-manager`,
-        // `greetd`, `wayfire`, `networkmanager`, `grub` y los llaveros, que es
-        // lo que esta prueba enumeraba de a uno cuando la lista estaba escrita
-        // acá. Sin él la instalación termina en una consola de texto.
+        // `greetd`, `wayfire`, `networkmanager` y los llaveros, que es lo que
+        // esta prueba enumeraba de a uno cuando la lista estaba escrita acá. Sin
+        // él la instalación termina en una consola de texto.
         //
         // Que ese metapaquete tenga las dependencias correctas es asunto de su
         // PKGBUILD, que vive en otro repositorio: nombrarlas de nuevo desde acá
@@ -666,11 +675,13 @@ zsh";
                 "{sobra} no tendría que estar en el sistema instalado"
             );
         }
-        // El archivo se redujo al metapaquete: si vuelve a tener decenas de
-        // entradas es que alguien copió la lista de la ISO de vuelta acá, que
-        // es exactamente la divergencia que se sacó de encima.
+        // El archivo se redujo al metapaquete más un puñado de agregados
+        // puntuales (el kernel, las fuentes de fuera de la ISO y los tres
+        // paquetes de Limine): si vuelve a tener decenas de entradas es que
+        // alguien copió la lista de la ISO de vuelta acá, que es exactamente la
+        // divergencia que se sacó de encima.
         assert!(
-            paquetes.len() < 10,
+            paquetes.len() < 15,
             "salieron {} paquetes; el escritorio va en las depends de              vasakos-desktop, no acá",
             paquetes.len()
         );

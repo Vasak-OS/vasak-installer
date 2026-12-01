@@ -284,8 +284,9 @@ def _aplicar_ajustes(installation):
         ("configuración de las cuentas", _sembrar_skel, False),
         # Con `installation` porque necesita el chroot; las demás sólo miran
         # archivos del destino.
-        ("nombre en el menú de arranque", lambda d: _rehacer_grub(d, installation), False),
-        # Va después de regenerar grub.cfg, que es lo que esta comprobación lee.
+        ("Limine con instantáneas", lambda d: _configurar_limine(d, installation), False),
+        # Va después de que Limine genere su `limine.conf`, que es lo que esta
+        # comprobación lee para ver si el arranque pide AppArmor.
         ("AppArmor en la línea de arranque", _verificar_apparmor_en_el_arranque, False),
         ("teclado del escritorio", _configurar_teclado_xkb, False),
         ("limpieza del medio live", _limpiar_rastros_del_live, True),
@@ -531,20 +532,17 @@ def _limpiar_rastros_del_live(destino):
 # sesión, medio minuto después, sin un solo mensaje de error.
 CONFIG_DE_SESION = ".config/wayfire.ini"
 
-# El drop-in que le pone el nombre a VasakOS en el menú de arranque.
-DROPIN_GRUB = "etc/default/grub.d/10-vasakos.cfg"
-
 
 # ── AppArmor ────────────────────────────────────────────────────────────────
 
 # Dónde deja cada gestor de arranque la línea de comandos del kernel.
 #
-# Se miran todos y no sólo el de GRUB, a propósito. Hoy el instalador fija
-# `"bootloader": "Grub"` —es el único de los que ofrece archinstall que arranca
-# en BIOS—, y el parámetro que enciende AppArmor viaja en un drop-in de
-# `/etc/default/grub.d/`, que sólo GRUB lee. Si mañana se ofreciera systemd-boot,
-# rEFInd, Limine o una UKI, ese drop-in dejaría de leerse y AppArmor se apagaría
-# **sin que nadie se entere**.
+# Se miran todos y no sólo el del cargador en uso, a propósito. Hoy el instalador
+# fija `"bootloader": "Limine"`, y la línea de comandos de Limine sale del
+# `KERNEL_CMDLINE` de `/etc/default/limine` que escribe `_configurar_limine`. Si
+# ese cmdline no pide AppArmor —antes el parámetro lo ponía un drop-in de
+# `/etc/default/grub.d/` que sólo GRUB leía—, o si mañana se cambiara de cargador,
+# AppArmor se apagaría **sin que nadie se entere**.
 #
 # Un mecanismo de seguridad que desaparece callado es peor que no tenerlo: nadie
 # lo va a extrañar y el sistema se va a seguir describiendo como si lo tuviera.
@@ -610,40 +608,163 @@ def _verificar_apparmor_en_el_arranque(destino):
     )
 
 
-def _rehacer_grub(destino, installation):
-    """Vuelve a generar `grub.cfg` para que el menú diga VasakOS.
+# El archivo que lee `limine-mkinitcpio-hook` para generar `limine.conf`, y donde
+# `limine-snapper-sync` busca sus claves. Según la ArchWiki, lo que diga este
+# archivo pisa a `/etc/limine-snapper-sync.conf`, así que todo va acá.
+ARCHIVO_LIMINE = "etc/default/limine"
 
-    Hace falta por el orden de archinstall. En `guided.py`:
+# El hook de initramfs que monta la instantánea como overlay al arrancarla desde
+# el menú. Sin él, elegir una instantánea no da un sistema usable. Hay dos formas
+# según el estilo del `HOOKS` del destino: `sd-btrfs-overlayfs` si usa los hooks
+# de systemd (`systemd`/`sd-*`), `btrfs-overlayfs` si usa los clásicos.
+HOOK_OVERLAYFS = "btrfs-overlayfs"
+HOOK_OVERLAYFS_SYSTEMD = "sd-btrfs-overlayfs"
 
-        line 118:  installation.add_bootloader(...)
-        line 146:  installation.add_additional_packages(...)
+# Cuántas instantáneas de snapper entran en el menú de arranque de Limine.
+MAX_SNAPSHOT_ENTRIES = 3
 
-    `grub.cfg` se genera en la línea 118, cuando todavía no está instalado
-    `vasak-desktop-settings` —que es quien trae el drop-in con
-    `GRUB_DISTRIBUTOR="VasakOS"`—. Así que el primer menú se arma leyendo el
-    `/etc/default/grub` de Arch, que dice `GRUB_DISTRIBUTOR="Arch"`, y el arranque
-    queda con el nombre equivocado hasta la próxima actualización de kernel.
+# La unidad de `limine-snapper-sync` que mantiene el menú al día con snapper. Es
+# de **sistema**: archinstall y este plugin corren `systemctl enable` sin
+# `--user`, así que una unidad de usuario no se encontraría.
+UNIDAD_SNAPPER_SYNC = "limine-snapper-sync.service"
 
-    Regenerarlo acá es la única forma de que el primer arranque ya esté bien: no
-    hay gancho entre el `pacman.strap('grub')` que hace archinstall y su
-    `grub-mkconfig`.
 
-    Si falla no se aborta: el sistema arranca igual, sólo que el menú dice Arch.
+def _uuid_de_la_raiz(destino):
+    """El UUID de la partición raíz, leído del `fstab` que ya escribió archinstall.
+
+    Se lee del `fstab` y no con `blkid` porque es el dato que archinstall acaba
+    de escribir para esta misma instalación —la línea cuyo punto de montaje es
+    `/`—: es puro texto, no hace falta un subproceso y se puede probar sin un
+    disco. `genfstab()` ya corrió cuando este gancho se ejecuta (ver
+    `on_genfstab`). Con btrfs todas las líneas comparten el mismo UUID; la de `/`
+    es la del subvolumen `@`, que es la que queremos.
     """
-    if not (destino / DROPIN_GRUB).is_file():
-        # Sin el drop-in no hay nada que ganar regenerando, y decirlo importa:
-        # significa que `vasak-desktop-settings` no llegó a instalarse.
-        registrar(f"no está /{DROPIN_GRUB}: el menú de arranque va a decir Arch", "warn")
+    fstab = destino / "etc" / "fstab"
+    try:
+        texto = fstab.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for linea in texto.splitlines():
+        campos = linea.split()
+        # fuente, punto de montaje, tipo, opciones, dump, pass
+        if len(campos) >= 2 and campos[1] == "/" and campos[0].startswith("UUID="):
+            return campos[0][len("UUID=") :]
+    return None
+
+
+def _escribir_default_limine(destino, uuid):
+    """Escribe `/etc/default/limine` con la línea de comandos y el orden del menú.
+
+    `KERNEL_CMDLINE[default]` lleva la raíz por UUID y el subvolumen `@`; sin
+    `rootflags=subvol=@` el initramfs monta el subvolumen crudo y no el sistema.
+    `FIND_BOOTLOADERS=yes` es lo que detecta Windows y otros Linux —el reemplazo
+    del `os-prober` de GRUB— y `BOOT_ORDER` pone a VasakOS primero y deja las
+    instantáneas al final.
+
+    El `lsm=` va literal y con `apparmor` **al final** de la lista: es lo que
+    antes metía el drop-in de GRUB de `vasak-desktop-settings`, que sólo lee
+    GRUB, y `lsm=` reemplaza la lista entera, no agrega. Sin esto el sistema
+    instalado arrancaría sin AppArmor. Es lo que después comprueba
+    `_verificar_apparmor_en_el_arranque` leyendo `limine.conf`.
+    """
+    lsm = "lsm=landlock,lockdown,yama,integrity,bpf,apparmor"
+    cmdline = f"root=UUID={uuid} rw rootflags=subvol=@ {lsm} quiet splash"
+    lineas = [
+        "# Escrito por el instalador de VasakOS.",
+        'ESP_PATH="/boot"',
+        f'KERNEL_CMDLINE[default]="{cmdline}"',
+        "FIND_BOOTLOADERS=yes",
+        'BOOT_ORDER="VasakOS, *, Windows Boot Manager, Snapshots"',
+        # De limine-snapper-sync. Va acá porque /etc/default/limine pisa a
+        # /etc/limine-snapper-sync.conf.
+        f"MAX_SNAPSHOT_ENTRIES={MAX_SNAPSHOT_ENTRIES}",
+    ]
+    archivo = destino / ARCHIVO_LIMINE
+    archivo.parent.mkdir(parents=True, exist_ok=True)
+    archivo.write_text("\n".join(lineas) + "\n", encoding="utf-8")
+
+
+def _hooks_con_overlayfs(hooks):
+    """Dada la lista de hooks de mkinitcpio, devuelve la lista con el de overlayfs.
+
+    Elige `sd-btrfs-overlayfs` si el `HOOKS` usa el estilo systemd (`systemd` o
+    algún `sd-*`) y `btrfs-overlayfs` si no. Devuelve `None` si el hook que
+    corresponde ya está —no se duplica—. Separado de la escritura para poder
+    probarlo sin tocar archivos.
+    """
+    estilo_systemd = "systemd" in hooks or any(h.startswith("sd-") for h in hooks)
+    hook = HOOK_OVERLAYFS_SYSTEMD if estilo_systemd else HOOK_OVERLAYFS
+    if hook in hooks:
+        return None
+    nuevos = list(hooks)
+    # Inmediatamente después de `filesystems`, como pide el README del hook: el
+    # overlay se monta sobre el sistema de archivos de la raíz, así que ése tiene
+    # que estar montado justo antes. Si no estuviera `filesystems` (configuración
+    # rara), al final, que es lo menos malo.
+    if "filesystems" in nuevos:
+        nuevos.insert(nuevos.index("filesystems") + 1, hook)
+    else:
+        nuevos.append(hook)
+    return nuevos
+
+
+def _agregar_hook_overlayfs(destino):
+    """Suma el hook de overlayfs al `HOOKS` de `/etc/mkinitcpio.conf` del destino."""
+    conf = destino / "etc" / "mkinitcpio.conf"
+    try:
+        texto = conf.read_text(encoding="utf-8")
+    except OSError as error:
+        registrar(f"no se pudo leer mkinitcpio.conf: {error}", "warn")
         return
 
-    if not (destino / "boot" / "grub").is_dir():
-        # Instalación sin GRUB —otro gestor de arranque— o el directorio no quedó
-        # donde se espera. No es un error nuestro.
-        registrar("no hay /boot/grub: no se regenera el menú")
+    coincidencia = re.search(r"^HOOKS=\((.*?)\)\s*$", texto, re.MULTILINE)
+    if coincidencia is None:
+        registrar("no se encontró la línea HOOKS=(...) en mkinitcpio.conf", "warn")
         return
 
-    installation.arch_chroot("grub-mkconfig -o /boot/grub/grub.cfg")
-    registrar("menú de arranque regenerado con el nombre de VasakOS")
+    hooks = coincidencia.group(1).split()
+    nuevos = _hooks_con_overlayfs(hooks)
+    if nuevos is None:
+        return
+    nueva_linea = f"HOOKS=({' '.join(nuevos)})"
+    texto = texto[: coincidencia.start()] + nueva_linea + texto[coincidencia.end() :]
+    conf.write_text(texto, encoding="utf-8")
+    registrar(f"hook de overlayfs agregado a mkinitcpio.conf: {nuevos[-1]}")
+
+
+def _configurar_limine(destino, installation):
+    """Configura Limine con instantáneas arrancables sobre el sistema instalado.
+
+    archinstall, con `"bootloader": "Limine"`, instala el binario, lo copia a la
+    ESP y crea la entrada EFI/BIOS, pero deja una `limine.conf` estática: sin el
+    menú de instantáneas, sin `FIND_BOOTLOADERS` y sin el hook de overlayfs. Esa
+    integración la hacen `limine-mkinitcpio-hook` y `limine-snapper-sync` a partir
+    de `/etc/default/limine`, que archinstall no escribe. Acá se escribe esa
+    configuración, se agrega el hook y se regenera para que lo generado pise la
+    estática.
+
+    Si falla no se aborta: el sistema arranca igual con el menú básico que dejó
+    archinstall, sólo que sin instantáneas en el menú.
+    """
+    uuid = _uuid_de_la_raiz(destino)
+    if uuid is None:
+        registrar(
+            "no se pudo leer el UUID de la raíz del fstab: Limine queda con su "
+            "configuración básica, sin instantáneas en el menú",
+            "warn",
+        )
+        return
+
+    _escribir_default_limine(destino, uuid)
+    _agregar_hook_overlayfs(destino)
+
+    # Regenera el initramfs —que dispara el hook que reescribe `limine.conf`
+    # desde `/etc/default/limine`— y, por las dudas, el `limine-update` del hook.
+    installation.arch_chroot("mkinitcpio -P")
+    installation.arch_chroot("limine-update")
+    # Mantiene el menú al día cuando snapper crea o borra instantáneas.
+    installation.arch_chroot(f"systemctl enable {UNIDAD_SNAPPER_SYNC}")
+    registrar("Limine configurado con instantáneas arrancables")
 
 
 def _sembrar_skel(destino):

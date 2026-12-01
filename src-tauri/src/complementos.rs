@@ -290,7 +290,7 @@ detectar = "gpu-amd"
             "vasak-session-manager",
             "greetd",
             "wayfire",
-            "grub",
+            "limine",
             "linux",
             "networkmanager",
         ];

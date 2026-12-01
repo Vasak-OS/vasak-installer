@@ -34,11 +34,14 @@ const INICIO_MIB: u64 = 1;
 /// La misma medida en UEFI y en BIOS: cambia el sistema de archivos y la bandera,
 /// no para qué sirve.
 ///
-/// 1 GiB y no 512 MiB porque en `/boot` viven el kernel y **los dos** initramfs
-/// (el normal y el de respaldo), y cada actualización de kernel los reescribe.
-/// Con 512 MiB un sistema con dos kernels y microcódigo queda al borde, y
-/// `pacman` fallando por espacio en `/boot` deja un sistema que no arranca.
-const ARRANQUE_MIB: u64 = 1024;
+/// 2 GiB. En `/boot` (que es la ESP, FAT32) viven el kernel y **los dos**
+/// initramfs —el normal y el de respaldo—, y cada actualización de kernel los
+/// reescribe; ya con 512 MiB un sistema con dos kernels y microcódigo quedaba al
+/// borde. Con Limine hace falta más todavía: `limine-snapper-sync` copia a la
+/// ESP los kernels e initramfs de cada instantánea arrancable del menú, así que
+/// 1 GiB se llena. `pacman` —o la sincronización de instantáneas— fallando por
+/// espacio en `/boot` deja un sistema que no arranca.
+const ARRANQUE_MIB: u64 = 2048;
 
 
 /// Lo que se deja libre al final del disco.
@@ -61,11 +64,14 @@ pub const MINIMO_GIB: u64 = 20;
 /// No es una preferencia: es el mismo cálculo que fija `ARRANQUE_MIB`. En
 /// VasakOS el ESP se monta en `/boot`, así que adentro viven el kernel, **los
 /// dos** initramfs —el normal y el de respaldo— y el microcódigo, y cada
-/// actualización de kernel los reescribe. Ahí está anotado por qué 512 MiB deja
-/// al sistema al borde y por qué se eligió 1 GiB.
+/// actualización de kernel los reescribe; con Limine, además, los kernels de
+/// cada instantánea arrancable. Ahí está anotado por qué 512 MiB deja al sistema
+/// al borde y por qué lo recomendable son ahora 2 GiB (`ARRANQUE_MIB`).
 ///
-/// 512 es entonces el piso absoluto, no lo recomendable. Se acepta porque un
-/// ESP ajeno es lo que es y no se puede agrandar sin mover particiones.
+/// 512 es entonces el piso absoluto, no lo recomendable: con un ESP de ese
+/// tamaño entran pocas instantáneas en el menú antes de llenarse. Se acepta
+/// igual porque un ESP ajeno es lo que es y no se puede agrandar sin mover
+/// particiones.
 ///
 /// **Un Windows recién instalado no llega**: su ESP es de 100 MiB, porque ahí
 /// adentro guarda sólo su cargador. Ese caso no se rechaza: se le crea uno
@@ -1984,7 +1990,7 @@ mod tests {
         assert_eq!(plan.len(), 2);
         assert_eq!(plan[0].rol, Rol::Esp);
         assert_eq!(plan[0].inicio_mib, 1);
-        assert_eq!(plan[0].tamano_mib, 1024);
+        assert_eq!(plan[0].tamano_mib, ARRANQUE_MIB);
         assert_eq!(plan[1].rol, Rol::Raiz);
 
         // Sin hueco entre las dos: la raíz empieza exactamente donde termina el
