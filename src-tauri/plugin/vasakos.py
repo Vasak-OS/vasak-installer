@@ -687,23 +687,45 @@ def _uuid_de_la_raiz(destino):
     return None
 
 
-def _escribir_default_limine(destino, uuid):
+def _fs_de_la_raiz(destino):
+    """El tipo de sistema de archivos de la raíz, del `fstab` (3er campo de `/`).
+
+    Decide qué lleva el cmdline y qué pasos son sólo-btrfs. `None` si no se pudo
+    leer la línea de `/`: ahí se trata como «no btrfs», que es lo conservador
+    —sin `rootflags=subvol=@`, que es lo único que rompería un arranque no-btrfs—.
+    """
+    fstab = destino / "etc" / "fstab"
+    try:
+        texto = fstab.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for linea in texto.splitlines():
+        campos = linea.split()
+        if len(campos) >= 3 and campos[1] == "/":
+            return campos[2]
+    return None
+
+
+def _escribir_default_limine(destino, uuid, es_btrfs):
     """Escribe `/etc/default/limine` con la línea de comandos y el orden del menú.
 
-    `KERNEL_CMDLINE[default]` lleva la raíz por UUID y el subvolumen `@`; sin
-    `rootflags=subvol=@` el initramfs monta el subvolumen crudo y no el sistema.
-    `FIND_BOOTLOADERS=yes` es lo que detecta Windows y otros Linux —el reemplazo
-    del `os-prober` de GRUB— y `BOOT_ORDER` pone a VasakOS primero y deja las
-    instantáneas al final.
+    `KERNEL_CMDLINE[default]` lleva la raíz por UUID. `rootflags=subvol=@` va
+    **sólo con btrfs**, que es donde la raíz vive en el subvolumen `@`: en ext4 o
+    xfs no hay subvolúmenes y `subvol=` hace que el montaje de la raíz falle, o
+    sea un sistema que no arranca. `FIND_BOOTLOADERS=yes` es lo que detecta
+    Windows y otros Linux —el reemplazo del `os-prober` de GRUB— y `BOOT_ORDER`
+    pone a VasakOS primero y deja las instantáneas al final.
 
-    El `lsm=` va literal y con `apparmor` **al final** de la lista: es lo que
-    antes metía el drop-in de GRUB de `vasak-desktop-settings`, que sólo lee
-    GRUB, y `lsm=` reemplaza la lista entera, no agrega. Sin esto el sistema
+    El `lsm=` y `quiet splash` van **siempre**, en todos los sistemas de
+    archivos. El `lsm=` va literal y con `apparmor` **al final** de la lista: es
+    lo que antes metía el drop-in de GRUB de `vasak-desktop-settings`, que sólo
+    lee GRUB, y `lsm=` reemplaza la lista entera, no agrega. Sin esto el sistema
     instalado arrancaría sin AppArmor. Es lo que después comprueba
     `_verificar_apparmor_en_el_arranque` leyendo `limine.conf`.
     """
     lsm = "lsm=landlock,lockdown,yama,integrity,bpf,apparmor"
-    cmdline = f"root=UUID={uuid} rw rootflags=subvol=@ {lsm} quiet splash"
+    raiz = f"root=UUID={uuid} rw rootflags=subvol=@" if es_btrfs else f"root=UUID={uuid} rw"
+    cmdline = f"{raiz} {lsm} quiet splash"
     lineas = [
         "# Escrito por el instalador de VasakOS.",
         'ESP_PATH="/boot"',
@@ -846,41 +868,59 @@ def _escribir_branding_limine(destino):
 
 
 def _configurar_limine(destino, installation):
-    """Configura Limine con instantáneas arrancables sobre el sistema instalado.
+    """Configura Limine sobre el sistema instalado, según el sistema de archivos.
 
     archinstall, con `"bootloader": "Limine"`, instala el binario, lo copia a la
-    ESP y crea la entrada EFI/BIOS, pero deja una `limine.conf` estática: sin el
-    menú de instantáneas, sin `FIND_BOOTLOADERS` y sin el hook de overlayfs. Esa
-    integración la hacen `limine-mkinitcpio-hook` y `limine-snapper-sync` a partir
-    de `/etc/default/limine`, que archinstall no escribe. Acá se escribe esa
-    configuración, se agrega el hook y se regenera para que lo generado pise la
-    estática.
+    ESP y crea la entrada EFI/BIOS, pero deja una `limine.conf` estática: sin
+    `FIND_BOOTLOADERS`, sin el estilo de VasakOS y —con btrfs— sin el menú de
+    instantáneas ni el hook de overlayfs. Esa integración la hacen
+    `limine-mkinitcpio-hook` y `limine-snapper-sync` a partir de
+    `/etc/default/limine`, que archinstall no escribe. Acá se escribe esa
+    configuración y se regenera para que lo generado pise la estática.
+
+    **Lo de las instantáneas es sólo-btrfs.** archinstall sólo arma snapper
+    cuando la raíz tiene el subvolumen `@` (btrfs); en ext4 o xfs no hay
+    subvolúmenes, así que ni el `rootflags=subvol=@` del cmdline, ni el hook de
+    overlayfs, ni `limine-snapper-sync` tienen sentido —y el primero dejaría un
+    sistema que no arranca—. El estilo del menú, en cambio, va en todos los casos.
 
     Si falla no se aborta: el sistema arranca igual con el menú básico que dejó
-    archinstall, sólo que sin instantáneas en el menú.
+    archinstall.
     """
     uuid = _uuid_de_la_raiz(destino)
     if uuid is None:
         registrar(
             "no se pudo leer el UUID de la raíz del fstab: Limine queda con su "
-            "configuración básica, sin instantáneas en el menú",
+            "configuración básica",
             "warn",
         )
         return
 
-    _escribir_default_limine(destino, uuid)
-    _agregar_hook_overlayfs(destino)
+    es_btrfs = _fs_de_la_raiz(destino) == "btrfs"
+
+    _escribir_default_limine(destino, uuid, es_btrfs)
+    # El hook de overlayfs sólo sirve para arrancar una instantánea, y eso es
+    # btrfs. En ext4/xfs no se toca el initramfs más que para regenerarlo.
+    if es_btrfs:
+        _agregar_hook_overlayfs(destino)
 
     # Regenera el initramfs —que dispara el hook que reescribe `limine.conf`
     # desde `/etc/default/limine`— y, por las dudas, el `limine-update` del hook.
     installation.arch_chroot("mkinitcpio -P")
     installation.arch_chroot("limine-update")
     # Estilo de VasakOS al tope de `limine.conf`, ya con las entradas que generó
-    # `limine-update`.
+    # `limine-update`. No depende del sistema de archivos: va siempre.
     _escribir_branding_limine(destino)
-    # Mantiene el menú al día cuando snapper crea o borra instantáneas.
-    installation.arch_chroot(f"systemctl enable {UNIDAD_SNAPPER_SYNC}")
-    registrar("Limine configurado con instantáneas arrancables")
+    # `limine-snapper-sync` mantiene el menú al día con snapper, que sólo existe
+    # con btrfs: en ext4/xfs no hay instantáneas que sincronizar.
+    if es_btrfs:
+        installation.arch_chroot(f"systemctl enable {UNIDAD_SNAPPER_SYNC}")
+
+    registrar(
+        "Limine configurado con instantáneas arrancables"
+        if es_btrfs
+        else "Limine configurado (sin instantáneas: la raíz no es btrfs)"
+    )
 
 
 def _sembrar_skel(destino):
