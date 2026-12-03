@@ -1005,42 +1005,68 @@ mod tests {
         }
     }
 
-    /// El disco montado tiene que salir marcado en uso y con sus particiones.
-    ///
-    /// Éste es el test que agarró el bug serio: `lsblk --json` **sin `--tree`**
-    /// devuelve las particiones como hermanas del disco, no anidadas, así que
-    /// leer `children` daba todo disco sin particiones. Con eso, el disco del
-    /// que se arrancó no figuraba en uso —el disco no está montado, lo está su
-    /// partición— y el instalador lo habría ofrecido para formatear.
-    #[test]
-    fn el_disco_montado_sale_en_uso_y_con_sus_particiones() {
-        let Ok(discos) = sondear_discos() else {
-            return;
+    /// Arma la salida plana de `lsblk --json` (sin `--tree`): el disco y sus
+    /// particiones como hermanos, unidos sólo por `pkname`, sin `children`.
+    fn salida_plana(disco_montado: &str, particion: Option<&str>) -> SalidaLsblk {
+        let part = match particion {
+            Some(pkname) => format!(
+                r#",{{
+                    "path": "/dev/sda1", "pkname": "{pkname}", "type": "part",
+                    "size": 536870912, "model": null, "rota": false,
+                    "log-sec": 512, "fstype": "ext4", "label": null,
+                    "mountpoints": ["/"], "start": 2048, "partn": 1,
+                    "parttype": null
+                }}"#
+            ),
+            None => String::new(),
         };
-        // En un contenedor la raíz suele ser un `overlay` sin disco detrás, así
-        // que no hay ninguno en uso y no hay nada que comprobar. En una máquina
-        // de verdad sí lo hay, y ahí este test es el que agarra el bug del
-        // anidamiento de `lsblk`.
-        let en_uso: Vec<&Disco> = discos.iter().filter(|d| d.en_uso).collect();
-        if en_uso.is_empty() {
-            return;
-        }
-        for d in en_uso {
-            assert!(
-                !d.particiones.is_empty(),
-                "{} salió en uso pero sin particiones",
-                d.ruta
-            );
-            // Y cada partición pertenece a su disco, no a otro.
-            for p in &d.particiones {
-                assert!(
-                    p.ruta.starts_with(&d.ruta),
-                    "{} no es partición de {}",
-                    p.ruta,
-                    d.ruta
-                );
-            }
-        }
+        let json = format!(
+            r#"{{"blockdevices": [{{
+                "path": "/dev/sda", "pkname": null, "type": "disk",
+                "size": 1000000000000, "model": "Disco", "rota": false,
+                "log-sec": 512, "fstype": null, "label": null,
+                "mountpoints": [{disco_montado}], "start": null, "partn": null,
+                "parttype": null
+            }}{part}]}}"#
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    /// El disco del que se arrancó no está montado él mismo: lo está su
+    /// partición. `lsblk --json` sin `--tree` la devuelve como hermana del
+    /// disco, así que si el parseo leyera `children` el disco saldría sin
+    /// particiones y sin marca de uso, y el instalador lo ofrecería para
+    /// formatear. Éste es el bug serio que protege la prueba.
+    #[test]
+    fn el_disco_con_una_particion_montada_sale_en_uso_y_con_esa_particion() {
+        let discos = discos_desde(&salida_plana("null", Some("sda")));
+        assert_eq!(discos.len(), 1);
+        assert!(
+            discos[0].en_uso,
+            "el disco con la raíz montada no salió en uso"
+        );
+        assert_eq!(discos[0].particiones.len(), 1);
+        assert_eq!(discos[0].particiones[0].ruta, "/dev/sda1");
+    }
+
+    /// Sin el vínculo `pkname` la partición queda huérfana: es la red de la
+    /// prueba anterior, que así no pasa por casualidad.
+    #[test]
+    fn una_particion_que_no_apunta_al_disco_no_se_le_asocia() {
+        let discos = discos_desde(&salida_plana("null", Some("sdb")));
+        assert!(discos[0].particiones.is_empty());
+        assert!(!discos[0].en_uso);
+    }
+
+    /// Un disco formateado entero y montado directo (p. ej. un NVMe sin tabla
+    /// de particiones) está en uso con la lista de particiones vacía, y es
+    /// válido. No depende del hardware de quien corra la prueba.
+    #[test]
+    fn el_disco_montado_entero_sale_en_uso_y_sin_particiones() {
+        let discos = discos_desde(&salida_plana(r#""/mnt""#, None));
+        assert_eq!(discos.len(), 1);
+        assert!(discos[0].en_uso);
+        assert!(discos[0].particiones.is_empty());
     }
 
     #[test]
