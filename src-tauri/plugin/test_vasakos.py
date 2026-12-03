@@ -729,14 +729,25 @@ class LimineConInstantaneas(unittest.TestCase):
         vasakos._configurar_limine(self.raiz, self.inst)
 
         self.assertIn("systemctl enable limine-snapper-sync.service", self.inst.ordenes)
-        self.assertIn("mkinitcpio -P", self.inst.ordenes)
+        self.assertIn("/usr/bin/mkinitcpio -P", self.inst.ordenes)
         self.assertIn("limine-update", self.inst.ordenes)
         # El initramfs se regenera con el hook ya puesto, no antes.
         self.assertLess(
-            self.inst.ordenes.index("mkinitcpio -P"),
+            self.inst.ordenes.index("/usr/bin/mkinitcpio -P"),
             self.inst.ordenes.index("limine-update"),
         )
         self.assertIn("MAX_SNAPSHOT_ENTRIES=3", self._default_limine())
+
+    def test_el_initramfs_se_regenera_con_la_ruta_absoluta_para_saltar_el_wrapper(self):
+        # `limine-mkinitcpio-hook` deja un wrapper en /usr/local/bin/mkinitcpio que
+        # pregunta con `read` interactivo; en el chroot no hay TTY y colgaría la
+        # instalación. Ninguna orden puede llamar a `mkinitcpio` por PATH.
+        self._destino_completo()
+        vasakos._configurar_limine(self.raiz, self.inst)
+        regeneran = [o for o in self.inst.ordenes if "mkinitcpio" in o.split()[0:1] or o.endswith("mkinitcpio -P")]
+        self.assertTrue(regeneran)
+        for orden in regeneran:
+            self.assertTrue(orden.startswith("/usr/bin/mkinitcpio"), orden)
 
     def _destino_sin_btrfs(self, fs):
         self._escribir("etc/fstab", f"UUID={self.UUID}\t/\t{fs}\trw,relatime\t0 1\n")
@@ -763,7 +774,7 @@ class LimineConInstantaneas(unittest.TestCase):
                 )
                 # Lo que no depende del FS sí se hace.
                 self.assertNotIn("rootflags", self._default_limine())
-                self.assertIn("mkinitcpio -P", self.inst.ordenes)
+                self.assertIn("/usr/bin/mkinitcpio -P", self.inst.ordenes)
                 self.assertIn("limine-update", self.inst.ordenes)
 
     def test_sin_btrfs_configurar_igual_aplica_el_estilo(self):

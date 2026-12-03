@@ -942,7 +942,14 @@ def _configurar_limine(destino, installation):
 
     # Regenera el initramfs —que dispara el hook que reescribe `limine.conf`
     # desde `/etc/default/limine`— y, por las dudas, el `limine-update` del hook.
-    installation.arch_chroot("mkinitcpio -P")
+    #
+    # El binario real por ruta absoluta, no `mkinitcpio` a secas: `limine-mkinitcpio-hook`
+    # instala un wrapper en `/usr/local/bin/mkinitcpio` que, con `-P`, pregunta
+    # «Would you like to run 'limine-mkinitcpio' now? [Y/n]» con un `read` — y en
+    # el chroot del instalador no hay nadie que conteste, así que la instalación
+    # se cuelga ahí sin que se vea el prompt. La actualización del menú la hace el
+    # `limine-update` de la línea siguiente.
+    installation.arch_chroot("/usr/bin/mkinitcpio -P")
     installation.arch_chroot("limine-update")
     # Estilo de VasakOS al tope de `limine.conf`, ya con las entradas que generó
     # `limine-update`. No depende del sistema de archivos: va siempre.
