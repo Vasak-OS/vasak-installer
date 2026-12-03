@@ -620,6 +620,10 @@ ARCHIVO_LIMINE = "etc/default/limine"
 HOOK_OVERLAYFS = "btrfs-overlayfs"
 HOOK_OVERLAYFS_SYSTEMD = "sd-btrfs-overlayfs"
 
+# El parámetro de arranque que le dice al kernel que la raíz es el subvolumen `@`
+# de btrfs. Sólo va con btrfs; en ext4/xfs rompería el arranque.
+ROOTFLAGS_BTRFS = "rootflags=subvol=@"
+
 # Cuántas instantáneas de snapper entran en el menú de arranque de Limine.
 MAX_SNAPSHOT_ENTRIES = 3
 
@@ -713,8 +717,8 @@ def _cmdline_con_extras(base, es_btrfs):
     """
     tokens = base.split()
     extra = []
-    if es_btrfs and "rootflags=subvol=@" not in tokens:
-        extra.append("rootflags=subvol=@")
+    if es_btrfs and ROOTFLAGS_BTRFS not in tokens:
+        extra.append(ROOTFLAGS_BTRFS)
     for opcion in ("quiet", "splash"):
         if opcion not in tokens:
             extra.append(opcion)
@@ -769,7 +773,7 @@ def _escribir_default_limine(destino, es_btrfs):
             "«+=» sin pisar el base",
             "warn",
         )
-        agregados = (["rootflags=subvol=@"] if es_btrfs else []) + ["quiet", "splash", lsm]
+        agregados = ([ROOTFLAGS_BTRFS] if es_btrfs else []) + ["quiet", "splash", lsm]
         cmdline_line = f'KERNEL_CMDLINE[default]+=" {" ".join(agregados)}"'
     lineas = [
         "# Escrito por el instalador de VasakOS.",
