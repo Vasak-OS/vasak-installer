@@ -916,6 +916,18 @@ def _escribir_branding_limine(destino):
     registrar("estilo de VasakOS aplicado al menú de Limine")
 
 
+def _chroot(installation, orden, detalle):
+    """Corre una orden en el chroot del destino anunciándola antes en el log.
+
+    Los pasos de Limine son varios `arch_chroot` seguidos y silenciosos; si uno
+    se cuelga, el log quedaba sin una sola línea que dijera en cuál. La línea de
+    «antes» es la que identifica el paso: un comando colgado no retorna, así que
+    sólo sirve haberlo anunciado antes de correrlo. La salida de cada comando
+    queda en el `install.log` de archinstall (`archinstall share-log`)."""
+    registrar(detalle)
+    return installation.arch_chroot(orden)
+
+
 def _configurar_limine(destino, installation):
     """Configura Limine sobre el sistema instalado, según el sistema de archivos.
 
@@ -953,15 +965,24 @@ def _configurar_limine(destino, installation):
     # el chroot del instalador no hay nadie que conteste, así que la instalación
     # se cuelga ahí sin que se vea el prompt. La actualización del menú la hace el
     # `limine-update` de la línea siguiente.
-    installation.arch_chroot("/usr/bin/mkinitcpio -P")
-    installation.arch_chroot("limine-update")
+    _chroot(
+        installation,
+        "/usr/bin/mkinitcpio -P",
+        "regenerando el initramfs del sistema instalado (mkinitcpio -P)… puede tardar",
+    )
+    _chroot(installation, "limine-update", "actualizando el menú de Limine (limine-update)…")
     # Estilo de VasakOS al tope de `limine.conf`, ya con las entradas que generó
     # `limine-update`. No depende del sistema de archivos: va siempre.
+    registrar("aplicando el estilo de VasakOS al menú de Limine…")
     _escribir_branding_limine(destino)
     # `limine-snapper-sync` mantiene el menú al día con snapper, que sólo existe
     # con btrfs: en ext4/xfs no hay instantáneas que sincronizar.
     if es_btrfs:
-        installation.arch_chroot(f"systemctl enable {UNIDAD_SNAPPER_SYNC}")
+        _chroot(
+            installation,
+            f"systemctl enable {UNIDAD_SNAPPER_SYNC}",
+            "habilitando la sincronización de instantáneas (limine-snapper-sync)…",
+        )
 
     registrar(
         "Limine configurado con instantáneas arrancables"
