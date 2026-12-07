@@ -672,10 +672,12 @@ MARCA_FIN = "# <<< VasakOS <<<"
 # computa `_get_kernel_params`: `cryptdevice=…:root root=/dev/mapper/root` en
 # LUKS, los de LVM, `resume=`, `root` real, `rootflags=subvol=@`, `rootfstype`—.
 # **No es `/boot/limine.conf`**: en UEFI va en el subdirectorio del binario
-# (`EFI/arch-limine/`) y en BIOS en `/boot/limine/`. Se prueban las dos; `removable`
-# va en `false`, así que no se usa `EFI/BOOT/`.
+# (`EFI/arch-limine/`) y en BIOS en `/boot/limine/`. Con `removable=true` archinstall
+# usa `EFI/BOOT/`; se incluye por si algún día se instala en modo removible. Se
+# prueban en orden y se toma el primero que tenga `cmdline:`.
 LIMINE_CONF_ARCHINSTALL = (
     "boot/EFI/arch-limine/limine.conf",
+    "boot/EFI/BOOT/limine.conf",
     "boot/limine/limine.conf",
 )
 
@@ -916,6 +918,31 @@ def _escribir_branding_limine(destino):
     registrar("estilo de VasakOS aplicado al menú de Limine")
 
 
+def _quitar_limine_conf_sombra(destino):
+    """Borra las `limine.conf` estáticas de archinstall que taparían la nuestra.
+
+    archinstall deja su config **al lado del binario EFI** que registró en la NVRAM
+    (`EFI/arch-limine/`), o en BIOS en `boot/limine/`. En el orden de búsqueda de
+    Limine la config de al lado del binario le gana a `/boot/limine.conf` (la raíz
+    de la ESP), que es la que genera `limine-update` con el estilo, el
+    `FIND_BOOTLOADERS` y el menú de instantáneas: con la de archinstall presente,
+    el menú que armamos nunca se lee. El README de limine-entry-tool lo dice —genera
+    entradas sólo en `$ESP_PATH/limine.conf`— y manda borrar las alternativas. Se
+    corre **después** de leerles el cmdline y de que `limine-update` haya generado
+    la nuestra; no se toca `/boot/limine.conf`.
+    """
+    for relativo in LIMINE_CONF_ARCHINSTALL:
+        archivo = destino / relativo
+        try:
+            archivo.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            registrar(f"no se pudo borrar la limine.conf de archinstall /{relativo}: {error}", "warn")
+            continue
+        registrar(f"quitada la limine.conf estática de archinstall en /{relativo}")
+
+
 def _chroot(installation, orden, detalle):
     """Corre una orden en el chroot del destino anunciándola antes en el log.
 
@@ -971,6 +998,11 @@ def _configurar_limine(destino, installation):
         "regenerando el initramfs del sistema instalado (mkinitcpio -P)… puede tardar",
     )
     _chroot(installation, "limine-update", "actualizando el menú de Limine (limine-update)…")
+    # archinstall dejó su `limine.conf` estática al lado del binario EFI, que en el
+    # orden de búsqueda de Limine le gana a la `/boot/limine.conf` que acaba de
+    # generar `limine-update`. Se borra para que arranque la nuestra (con el estilo,
+    # `FIND_BOOTLOADERS` y las instantáneas).
+    _quitar_limine_conf_sombra(destino)
     # Estilo de VasakOS al tope de `limine.conf`, ya con las entradas que generó
     # `limine-update`. No depende del sistema de archivos: va siempre.
     registrar("aplicando el estilo de VasakOS al menú de Limine…")

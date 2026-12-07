@@ -789,6 +789,83 @@ class LimineConInstantaneas(unittest.TestCase):
         vasakos._configurar_limine(self.raiz, self.inst)
         self.assertIn("cryptdevice=UUID=9f8e7d6c", self._default_limine())
 
+    # ── limine.conf estáticas de archinstall que tapan la nuestra ──────────
+
+    SOMBRAS = (
+        "boot/EFI/arch-limine/limine.conf",
+        "boot/EFI/BOOT/limine.conf",
+        "boot/limine/limine.conf",
+    )
+
+    def test_la_limine_conf_removible_tambien_es_candidata_de_archinstall(self):
+        self.assertIn("boot/EFI/BOOT/limine.conf", vasakos.LIMINE_CONF_ARCHINSTALL)
+
+    def test_quitar_sombra_borra_las_tres_rutas_y_no_toca_la_nuestra(self):
+        for ruta in self.SOMBRAS:
+            self._escribir(ruta, "timeout: 5\n")
+        nuestra = self._escribir("boot/limine.conf", "/Nuestra\n")
+
+        vasakos._quitar_limine_conf_sombra(self.raiz)
+
+        for ruta in self.SOMBRAS:
+            self.assertFalse((self.raiz / ruta).exists(), ruta)
+        self.assertEqual(nuestra.read_text(encoding="utf-8"), "/Nuestra\n")
+
+    def test_quitar_sombra_tolera_que_falten_rutas_en_uefi_o_bios(self):
+        for presente in ("boot/EFI/arch-limine/limine.conf", "boot/limine/limine.conf"):
+            with self.subTest(presente=presente):
+                self._escribir(presente, "timeout: 5\n")
+                vasakos._quitar_limine_conf_sombra(self.raiz)
+                self.assertFalse((self.raiz / presente).exists())
+        # Sin ninguna tampoco revienta.
+        vasakos._quitar_limine_conf_sombra(self.raiz)
+
+    def test_quitar_sombra_sigue_con_las_demas_si_una_no_se_puede_borrar(self):
+        # Un directorio con ese nombre hace fallar unlink() con OSError real.
+        (self.raiz / self.SOMBRAS[0]).mkdir(parents=True)
+        otra = self._escribir(self.SOMBRAS[2], "timeout: 5\n")
+
+        vasakos._quitar_limine_conf_sombra(self.raiz)
+
+        self.assertFalse(otra.exists())
+
+    def test_configurar_borra_la_sombra_despues_de_heredar_el_cmdline(self):
+        self._destino_completo()
+        self._conf_de_archinstall(self.CRYPT)
+        sombra = self.raiz / "boot/EFI/arch-limine/limine.conf"
+        self._escribir("boot/limine.conf", "/Entrada uno\n")
+
+        vasakos._configurar_limine(self.raiz, self.inst)
+
+        self.assertIn("cryptdevice=UUID=9f8e7d6c", self._default_limine())
+        self.assertFalse(sombra.exists())
+        nuestra = (self.raiz / "boot/limine.conf").read_text(encoding="utf-8")
+        self.assertTrue(nuestra.startswith(vasakos.MARCA_INICIO))
+
+    def test_configurar_borra_la_sombra_entre_limine_update_y_el_estilo(self):
+        self._destino_completo()
+        sombra = self._escribir("boot/EFI/BOOT/limine.conf", "timeout: 5\n")
+        visto = {}
+        original = vasakos._escribir_branding_limine
+
+        class Espia:
+            def arch_chroot(_, orden):
+                if orden == "limine-update":
+                    visto["al_actualizar"] = sombra.exists()
+
+        def branding(destino):
+            visto["al_estilizar"] = sombra.exists()
+            original(destino)
+
+        vasakos._escribir_branding_limine = branding
+        try:
+            vasakos._configurar_limine(self.raiz, Espia())
+        finally:
+            vasakos._escribir_branding_limine = original
+
+        self.assertTrue(visto["al_actualizar"])
+        self.assertFalse(visto["al_estilizar"])
+
     def test_esta_en_el_flujo_de_los_ajustes(self):
         import inspect
 
