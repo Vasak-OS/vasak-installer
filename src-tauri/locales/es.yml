@@ -198,6 +198,11 @@ disco:
   ext4Ayuda: El más conocido y el más simple. Sin instantáneas ni compresión.
   xfsNombre: XFS
   xfsAyuda: Rápido con archivos grandes. Sin instantáneas.
+  sinRollbackTitulo: Sin recuperación ni instantáneas
+  sinRollback: >-
+    La recuperación de VasakOS —volver atrás si una actualización falla— y las
+    instantáneas necesitan los subvolúmenes de Btrfs. Con Ext4 o XFS no están
+    disponibles. Elegí Btrfs si querés recuperación desde el primer día.
   cifrar: Cifrar el disco
   cifrarAyuda: >-
     Todo el sistema queda cifrado y hay que escribir una frase en cada arranque,
