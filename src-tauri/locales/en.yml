@@ -197,6 +197,11 @@ disco:
   ext4Ayuda: The best known and the simplest. No snapshots, no compression.
   xfsNombre: XFS
   xfsAyuda: Fast with large files. No snapshots.
+  sinRollbackTitulo: No recovery or snapshots
+  sinRollback: >-
+    VasakOS recovery —rolling back if an update fails— and snapshots rely on
+    Btrfs subvolumes. They are unavailable with Ext4 or XFS. Choose Btrfs if you
+    want recovery from day one.
   cifrar: Encrypt the disk
   cifrarAyuda: >-
     The whole system is encrypted and you type a passphrase at every boot, before
