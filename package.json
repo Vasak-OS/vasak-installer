@@ -1,7 +1,7 @@
 {
   "name": "vasak-installer",
   "private": true,
-  "version": "0.14.13",
+  "version": "0.14.14",
   "type": "module",
   "scripts": {
     "dev": "bunx --bun vite",
@@ -18,34 +18,36 @@
       "pinia": "La 4 es un salto mayor del andamiaje que comparten catorce aplicaciones del taller (decisión en vasak-file-manager#90): va en su propio PR, coordinado con el resto. Se saca cuando el taller entero pase a pinia 4.",
       "typescript": "La 7 es el compilador nativo y no trae `typescript/lib/tsc`, que vue-tsc 3.3 busca ahí: el typecheck se cae antes de mirar un archivo. Se saca cuando vue-tsc declare soporte de TypeScript 7.",
       "vite": "La 8 cambia rollup por rolldown: es un salto mayor del andamiaje de compilación, y lo que hay que verificar —que la ventana empaquetada abra y cargue igual— no lo dice ninguna prueba automática. Va en su propio PR; se saca cuando se pruebe la aplicación compilada con vite 8 dentro de la sesión.",
+      "@tauri-apps/api": "La 2.13 va con el crate tauri 2.13, que todavía no se puede resolver: tauri-plugin y tauri-build fijan tauri-utils ~2.10 y la prueba tauri-version-alignment exige el mismo major.minor entre el crate y el paquete de npm. Se saca cuando salgan los plugins y tauri-build compatibles con tauri 2.13 (cargo update -p tauri --precise 2.13.0 resuelve sin conflicto).",
+      "@tauri-apps/cli": "Va junto con @tauri-apps/api y el crate tauri: la 2.13 espera tauri 2.13. Misma condición de salida.",
       "gtk (crate de Rust)": "Va atado a la 0.18 que usan tauri y webkit2gtk: otra versión metería una segunda copia de los enlaces a GTK. Se saca cuando tauri suba de gtk-rs."
     }
   },
   "dependencies": {
-    "@tailwindcss/vite": "^4.3.3",
-    "@tauri-apps/api": "^2.12.4",
-    "@tauri-apps/plugin-shell": "^2.5.0",
-    "@vasakgroup/plugin-config-manager": "^2.13.0",
-    "@vasakgroup/plugin-vicons": "^2.2.2",
-    "@vasakgroup/plugin-vsk-contextual-menu": "^2.0.3",
-    "@vasakgroup/plugin-vsk-journal": "^2.0.1",
-    "@vasakgroup/tauri-plugin-i18n": "^2.3.1",
-    "@vasakgroup/vue-libvasak": "^2.23.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/api": "~2.12.5",
+    "@tauri-apps/plugin-shell": "^2.6.0",
+    "@vasakgroup/plugin-config-manager": "^2.13.1",
+    "@vasakgroup/plugin-vicons": "^2.2.3",
+    "@vasakgroup/plugin-vsk-contextual-menu": "^2.0.4",
+    "@vasakgroup/plugin-vsk-journal": "^2.0.2",
+    "@vasakgroup/tauri-plugin-i18n": "^2.3.2",
+    "@vasakgroup/vue-libvasak": "^2.24.0",
     "pinia": "^3.0.4",
-    "vue": "^3.5.44"
+    "vue": "^3.5.47"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.5.15",
+    "@biomejs/biome": "^2.6.10",
     "@happy-dom/global-registrator": "^20.14.6",
-    "@tauri-apps/cli": "^2.12.3",
-    "@types/bun": "^1.4.3",
-    "@types/node": "^26.6.5",
-    "@vitejs/plugin-vue": "^6.0.10",
-    "@vue/compiler-sfc": "^3.5.44",
-    "@vue/test-utils": "^2.5.1",
-    "tailwindcss": "^4.3.3",
+    "@tauri-apps/cli": "~2.12.6",
+    "@types/bun": "^1.4.5",
+    "@types/node": "^26.6.11",
+    "@vitejs/plugin-vue": "^6.1.1",
+    "@vue/compiler-sfc": "^3.5.47",
+    "@vue/test-utils": "^2.6.0",
+    "tailwindcss": "^4.3.5",
     "typescript": "^5.9.3",
-    "vite": "^7.3.7",
-    "vue-tsc": "^3.3.13"
+    "vite": "^7.3.8",
+    "vue-tsc": "^3.4.1"
   }
 }
