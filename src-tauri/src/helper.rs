@@ -425,6 +425,35 @@ fn mensaje_espejos(resultado: Result<(), String>, cancelado: bool) -> Result<(),
     }
 }
 
+/// La compuerta de espejos de [`instalar`], aparte para poder probarla.
+///
+/// Arma la vigilancia, avisa por `salida` y traduce el resultado con
+/// [`mensaje_espejos`]. No se prueba con un espejo de verdad —eso pide pacman y
+/// red—, pero sí con una cancelación ya pedida: ahí
+/// [`conflictos::espejos_alcanzables`] corta sin lanzar nada y se recorre todo
+/// el cableado.
+fn compuerta_espejos(
+    salida: &Salida,
+    dir: &Path,
+    grupo: &GrupoProcesos,
+    cancelado: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    log(
+        salida,
+        Nivel::Info,
+        "comprobando que responda algún espejo…",
+    );
+    let vigilancia = conflictos::Vigilancia {
+        plazo: PLAZO_COMPROBACION,
+        cancelado,
+        grupo,
+    };
+    mensaje_espejos(
+        conflictos::espejos_alcanzables(dir, &vigilancia),
+        cancelado.load(Ordering::SeqCst),
+    )
+}
+
 /// Corre la instalación de punta a punta.
 fn instalar(
     salida: &Salida,
@@ -630,22 +659,7 @@ fn instalar(
     // de conflictos de abajo —que tolera no poder comprobar—, un fallo acá **sí**
     // frena: sin espejo no hay nada que instalar, y seguir sólo garantiza un
     // disco en blanco y el mismo error, pero tarde.
-    log(
-        salida,
-        Nivel::Info,
-        "comprobando que responda algún espejo…",
-    );
-    let vigilancia_espejos = conflictos::Vigilancia {
-        plazo: PLAZO_COMPROBACION,
-        cancelado,
-        grupo,
-    };
-    // Una cancelación se informa como tal, no como un espejo caído: ver
-    // [`mensaje_espejos`].
-    mensaje_espejos(
-        conflictos::espejos_alcanzables(Path::new(DIR_TRABAJO), &vigilancia_espejos),
-        cancelado.load(Ordering::SeqCst),
-    )?;
+    compuerta_espejos(salida, Path::new(DIR_TRABAJO), grupo, cancelado)?;
 
     // ── Que los paquetes se puedan instalar juntos ─────────────────────────
     //
@@ -1204,6 +1218,25 @@ mod tests {
         // va en `OpenOptions` justamente para que no haya una ventana entre
         // crear y ajustar.
         assert_eq!(modo, 0o600, "quedó en {modo:o}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn la_compuerta_frena_si_ya_se_cancelo() {
+        let dir = std::env::temp_dir().join(format!("vsk-test-compuerta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let salida: Salida = Arc::new(Mutex::new(std::io::stdout()));
+        let grupo: GrupoProcesos = Arc::new(AtomicI32::new(0));
+        let cancelado = Arc::new(AtomicBool::new(true));
+
+        // Con la cancelación ya pedida nada se lanza —ni pacman—, así que corre
+        // igual donde no hay pacman ni root.
+        let resultado = compuerta_espejos(&salida, &dir, &grupo, &cancelado);
+
+        assert_eq!(resultado, Err("la instalación se canceló".to_string()));
+        assert_eq!(grupo.load(Ordering::SeqCst), 0);
+        assert!(!dir.join("espejos").exists(), "quedó la raíz de prueba");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

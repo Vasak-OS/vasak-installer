@@ -1081,6 +1081,59 @@ Replaces        : None
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Un directorio propio para cada prueba de `correr`.
+    fn dir_de_prueba(nombre: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vasak-{nombre}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("crear el directorio de prueba");
+        dir
+    }
+
+    #[test]
+    fn correr_con_un_comando_que_falla_da_ok_false() {
+        // `sh` existe en cualquier runner: ejercita el camino real de lanzar,
+        // esperar y dejar el stderr en el archivo, sin pacman ni root.
+        let dir = dir_de_prueba("correr-falla");
+        let (cancelado, grupo) = vigilancia();
+        let v = Vigilancia {
+            plazo: Duration::from_secs(60),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
+        let mut comando = Command::new("sh");
+        comando.arg("-c").arg("echo 'TLS EOF' 1>&2; exit 1");
+        let error = dir.join("sync.err");
+
+        let resultado = correr(comando, &dir.join("sync.out"), &error, &v);
+
+        assert_eq!(resultado, Ok(false));
+        let texto = std::fs::read_to_string(&error).expect("leer el error");
+        assert!(texto.contains("TLS EOF"), "el error fue {texto:?}");
+        // Al terminar deja el grupo en cero: no apunta a un proceso ya muerto.
+        assert_eq!(grupo.load(Ordering::SeqCst), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn correr_con_un_comando_que_anda_da_ok_true() {
+        let dir = dir_de_prueba("correr-anda");
+        let (cancelado, grupo) = vigilancia();
+        let v = Vigilancia {
+            plazo: Duration::from_secs(60),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
+        let mut comando = Command::new("sh");
+        comando.arg("-c").arg("exit 0");
+
+        let resultado = correr(comando, &dir.join("sync.out"), &dir.join("sync.err"), &v);
+
+        assert_eq!(resultado, Ok(true));
+        assert_eq!(grupo.load(Ordering::SeqCst), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn la_sincronizacion_exitosa_no_lee_el_error() {
         let leido = std::cell::Cell::new(false);
