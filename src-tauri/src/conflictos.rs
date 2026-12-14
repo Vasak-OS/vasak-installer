@@ -370,6 +370,65 @@ pub fn revisar(
     veredicto
 }
 
+/// ¿Responde algún espejo? — **comprobado antes de formatear.**
+///
+/// Lo primero que hace `pacstrap` es `pacman -Syy`: sincronizar las bases de los
+/// repositorios. Con el espejo caído muere ahí —pero para entonces el disco ya
+/// está formateado, y el error queda enterrado en el registro de archinstall—.
+/// Esto corre el mismo `pacman -Sy` antes, con el disco todavía intacto.
+///
+/// A diferencia de [`revisar`], **un fallo acá sí frena la instalación**: sin un
+/// espejo que responda no hay nada que instalar, así que seguir sólo garantiza un
+/// disco en blanco. Sólo comprueba que las bases se bajen; que después cada
+/// paquete esté y pueda convivir lo miran la resolución y [`revisar`].
+///
+/// shortcut: vuelve a sincronizar lo que [`revisar`] sincroniza enseguida
+/// después; en el camino feliz son unos segundos sobre tmpfs, y en el que
+/// importa —sin espejo— esto corta antes de que `revisar` llegue a correr. Si la
+/// doble sincronización llega a molestar, unificar las dos en una sola base.
+pub fn espejos_alcanzables(dir: &Path, vigilancia: &Vigilancia) -> Result<(), String> {
+    sincronizar(dir, None, vigilancia)
+}
+
+/// El trabajo de [`espejos_alcanzables`], con una costura para las pruebas.
+///
+/// `config` deja apuntar a un `pacman.conf` propio —un espejo muerto, en las
+/// pruebas— en vez del del sistema. En producción es `None`.
+fn sincronizar(dir: &Path, config: Option<&Path>, vigilancia: &Vigilancia) -> Result<(), String> {
+    let raiz = dir.join("espejos");
+    let db = raiz.join("var/lib/pacman");
+    let _ = std::fs::remove_dir_all(&raiz);
+    std::fs::create_dir_all(&db).map_err(|e| format!("no se pudo crear {}: {e}", db.display()))?;
+
+    let error = raiz.join("sync.err");
+    let mut comando = Command::new("pacman");
+    comando
+        .arg("-Sy")
+        .arg("--dbpath")
+        .arg(&db)
+        .arg("--noconfirm");
+    if let Some(config) = config {
+        comando.arg("--config").arg(config);
+    }
+    let resultado = correr(comando, &raiz.join("sync.out"), &error, vigilancia);
+
+    // El error se lee antes de borrar la raíz: `pacman` escribe ahí el motivo
+    // real —el TLS EOF del espejo, por ejemplo—, que es lo que hay que mostrar.
+    let veredicto = match resultado {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(std::fs::read_to_string(&error)
+            .unwrap_or_default()
+            .trim()
+            .to_string()),
+        Err(motivo) => Err(motivo),
+    };
+
+    // Las bases bajadas son decenas de MiB en tmpfs: se borran pase lo que pase,
+    // igual que en [`revisar`].
+    let _ = std::fs::remove_dir_all(&raiz);
+    veredicto
+}
+
 /// El trabajo de [`revisar`], sin la limpieza.
 ///
 /// Separado para que la raíz de prueba se borre por los dos caminos sin repetir
@@ -544,6 +603,7 @@ fn describir(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// Una vigilancia para los tests: plazo corto, sin cancelación pedida.
     ///
@@ -787,6 +847,128 @@ Replaces        : None
         // Y el grupo queda en cero: un número que ya no es de nadie podría ser
         // el de otro proceso que reutilizó el pid.
         assert_eq!(grupo.load(Ordering::SeqCst), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Un `pacman.conf` con un único repositorio cuyo espejo rechaza la
+    /// conexión al instante: el puerto 9 (descarte) de la propia máquina, sin
+    /// red real. Así un espejo caído se reproduce igual en cualquier lado.
+    fn config_con_espejo_muerto(dir: &Path) -> PathBuf {
+        let config = dir.join("pacman.conf");
+        let contenido = format!(
+            "[options]\nArchitecture = auto\nDBPath = {}\n\n[core]\nServer = http://127.0.0.1:9/$repo\n",
+            dir.join("dbpath-ignorado").display()
+        );
+        std::fs::write(&config, contenido).expect("escribir el pacman.conf de prueba");
+        config
+    }
+
+    /// El cuerpo de la prueba del espejo caído; sólo corre como root, igual que
+    /// el helper en producción (`pacman -Sy` se niega a sincronizar sin serlo).
+    fn comprobar_espejo_muerto() {
+        let dir = std::env::temp_dir().join(format!("vasak-espejo-muerto-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("crear el directorio de prueba");
+        let config = config_con_espejo_muerto(&dir);
+
+        let (cancelado, grupo) = vigilancia();
+        let v = Vigilancia {
+            plazo: Duration::from_secs(30),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
+        let resultado = sincronizar(&dir, Some(&config), &v);
+
+        let motivo = resultado.expect_err("un espejo que no responde tiene que frenar");
+        // Falla por el espejo y no por otra cosa (permisos, falta de root…): el
+        // motivo es el stderr real de pacman, que es lo que se le muestra a quien
+        // instala.
+        assert!(
+            motivo.contains("127.0.0.1"),
+            "el motivo no nombra al espejo: {motivo}"
+        );
+        assert!(
+            !motivo.contains("superusuario") && !motivo.contains("root"),
+            "{motivo}"
+        );
+        // Sin fugas: las bases de prueba se borran también por el camino de error.
+        assert!(!dir.join("espejos").exists(), "quedó la raíz de prueba");
+        assert_eq!(grupo.load(Ordering::SeqCst), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn un_espejo_caido_frena_la_comprobacion_de_espejos() {
+        // Es el bug: con el espejo caído `revisar` caía a la base vieja de la ISO
+        // y pasaba, se formateaba el disco y recién ahí moría `pacstrap`.
+        //
+        // `pacman -Sy` exige ser root. Como root se corre directo; si no, la
+        // prueba se relanza a sí misma en un espacio de nombres de usuario
+        // (`unshare -r`), donde es root sin serlo en el sistema. Si el entorno
+        // no lo permite, se avisa y no se prueba: nunca pasa en falso.
+        // SEGURIDAD: `geteuid` no recibe argumentos ni toca memoria.
+        if unsafe { libc::geteuid() } == 0 {
+            comprobar_espejo_muerto();
+            return;
+        }
+
+        let hay_userns = Command::new("unshare")
+            .args(["-r", "true"])
+            .status()
+            .map(|e| e.success())
+            .unwrap_or(false);
+        if !hay_userns {
+            eprintln!("SIN PROBAR: ni root ni `unshare -r` disponibles para correr pacman -Sy");
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("ruta del ejecutable de prueba");
+        let salida = Command::new("unshare")
+            .args(["-r"])
+            .arg(exe)
+            .args([
+                "--exact",
+                "conflictos::tests::un_espejo_caido_frena_la_comprobacion_de_espejos",
+            ])
+            .output()
+            .expect("relanzar la prueba como root");
+        assert!(
+            salida.status.success(),
+            "falló como root:\n{}\n{}",
+            String::from_utf8_lossy(&salida.stdout),
+            String::from_utf8_lossy(&salida.stderr)
+        );
+    }
+
+    #[test]
+    fn cancelar_corta_la_comprobacion_de_espejos_enseguida() {
+        // Igual que con `revisar`: es antes de tocar el disco, cancelar tiene que
+        // ser gratis. No depende de root ni de la red: la cancelación se atiende
+        // antes de mirar a pacman.
+        let dir = std::env::temp_dir().join(format!("vasak-espejos-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("crear el directorio de prueba");
+        let config = config_con_espejo_muerto(&dir);
+
+        let (cancelado, grupo) = vigilancia();
+        cancelado.store(true, Ordering::SeqCst);
+        let v = Vigilancia {
+            plazo: Duration::from_secs(60),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
+
+        let empezo = Instant::now();
+        let resultado = sincronizar(&dir, Some(&config), &v);
+
+        assert_eq!(resultado, Err("la instalación se canceló".to_string()));
+        assert!(
+            empezo.elapsed() < Duration::from_secs(10),
+            "tardó {:?}",
+            empezo.elapsed()
+        );
+        assert_eq!(grupo.load(Ordering::SeqCst), 0);
+        assert!(!dir.join("espejos").exists(), "quedó la raíz de prueba");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

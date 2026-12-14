@@ -606,6 +606,37 @@ fn instalar(
         }
     };
 
+    // ── Que responda algún espejo ──────────────────────────────────────────
+    //
+    // Lo primero que hace archinstall es `pacman -Syy`; con el espejo caído
+    // muere ahí, pero el disco ya quedó formateado y el error enterrado en su
+    // registro. Se comprueba acá, con el disco intacto. A diferencia del chequeo
+    // de conflictos de abajo —que tolera no poder comprobar—, un fallo acá **sí**
+    // frena: sin espejo no hay nada que instalar, y seguir sólo garantiza un
+    // disco en blanco y el mismo error, pero tarde.
+    log(
+        salida,
+        Nivel::Info,
+        "comprobando que responda algún espejo…",
+    );
+    let vigilancia_espejos = conflictos::Vigilancia {
+        plazo: PLAZO_COMPROBACION,
+        cancelado,
+        grupo,
+    };
+    if let Err(motivo) =
+        conflictos::espejos_alcanzables(Path::new(DIR_TRABAJO), &vigilancia_espejos)
+    {
+        // Una cancelación se informa como tal, no como un espejo caído.
+        if cancelado.load(Ordering::SeqCst) {
+            return Err(motivo);
+        }
+        return Err(format!(
+            "no se pudo sincronizar ningún espejo, así que no se tocó el disco: {motivo}. \
+             Revisá la conexión a internet o el mirrorlist y probá de nuevo."
+        ));
+    }
+
     // ── Que los paquetes se puedan instalar juntos ─────────────────────────
     //
     // El último punto en que el disco está intacto. Una instalación murió acá

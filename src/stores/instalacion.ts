@@ -129,10 +129,7 @@ export interface VistaPrevia {
  * único que deja al otro sistema arrancando.
  */
 export type EsquemaDisco =
-	| 'borrar_todo'
-	| 'junto_a_otro_sistema'
-	| 'sobre_una_particion'
-	| 'manual';
+	'borrar_todo' | 'junto_a_otro_sistema' | 'sobre_una_particion' | 'manual';
 
 /** Qué hacer con una partición, en el modo manual. */
 export interface AsignacionManual {
