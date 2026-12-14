@@ -216,13 +216,15 @@ pub fn run() -> ! {
                         resultado: Resultado::correcto(json!({ "arrancada": true })),
                     },
                 );
-                let resultado = instalar(&salida, &grupo, &cancelado, &plan);
+                let disco_tocado = Arc::new(AtomicBool::new(false));
+                let resultado = instalar(&salida, &grupo, &cancelado, &plan, &disco_tocado);
                 match resultado {
                     Ok(()) => emitir(
                         &salida,
                         &Mensaje::Done {
                             ok: true,
                             error: None,
+                            disco_intacto: false,
                         },
                     ),
                     Err(e) => {
@@ -232,6 +234,7 @@ pub fn run() -> ! {
                             &Mensaje::Done {
                                 ok: false,
                                 error: Some(e),
+                                disco_intacto: !disco_tocado.load(Ordering::SeqCst),
                             },
                         );
                     }
@@ -460,6 +463,7 @@ fn instalar(
     grupo: &GrupoProcesos,
     cancelado: &Arc<AtomicBool>,
     plan: &PlanInstalacion,
+    disco_tocado: &AtomicBool,
 ) -> Result<(), String> {
     // ── Comprobaciones que van antes de tocar nada ──────────────────────────
     //
@@ -783,6 +787,11 @@ fn instalar(
     if cancelado.load(Ordering::SeqCst) {
         return Err("la instalación se canceló".to_string());
     }
+
+    // Punto sin retorno: archinstall formatea apenas arranca, así que de acá en
+    // más un fallo puede dejar el disco a medio escribir. Marcarlo acá es lo que
+    // deja a la interfaz distinguir «frenamos a tiempo» de «se cortó a mitad».
+    disco_tocado.store(true, Ordering::SeqCst);
 
     let mut proceso = comando
         .spawn()

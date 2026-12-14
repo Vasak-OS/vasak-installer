@@ -990,6 +990,19 @@ Replaces        : None
         // prueba se relanza a sí misma en un espacio de nombres de usuario
         // (`unshare -r`), donde es root sin serlo en el sistema. Si el entorno
         // no lo permite, se avisa y no se prueba: nunca pasa en falso.
+        //
+        // Tampoco corre sin `pacman` (Debian, Fedora): `sincronizar` daría el
+        // error de spawn y la aserción del espejo fallaría sin ser un bug.
+        let hay_pacman = Command::new("pacman")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !hay_pacman {
+            eprintln!("SIN PROBAR: `pacman` no está instalado en este equipo");
+            return;
+        }
+
         // SEGURIDAD: `geteuid` no recibe argumentos ni toca memoria.
         if unsafe { libc::geteuid() } == 0 {
             comprobar_espejo_muerto();

@@ -320,8 +320,15 @@ fn repartir(
                 serde_json::json!({ "nivel": nivel, "linea": linea }),
             );
         }
-        Mensaje::Done { ok, error } => {
-            let _ = app.emit(EVENTO_FIN, serde_json::json!({ "ok": ok, "error": error }));
+        Mensaje::Done {
+            ok,
+            error,
+            disco_intacto,
+        } => {
+            let _ = app.emit(
+                EVENTO_FIN,
+                serde_json::json!({ "ok": ok, "error": error, "disco_intacto": disco_intacto }),
+            );
         }
     }
 }

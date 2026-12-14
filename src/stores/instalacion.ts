@@ -276,6 +276,9 @@ export const useInstalacionStore = defineStore('instalacion', () => {
 	const registro = ref<LineaRegistro[]>([]);
 	const terminada = ref(false);
 	const fallo = ref<string | null>(null);
+	// En un fallo, si el disco quedó intacto porque se frenó antes de formatear:
+	// cambia el aviso del panel para no asustar con un «quedó a medias» que no pasó.
+	const discoIntacto = ref(false);
 
 	function anotarProgreso(p: ProgresoPaso) {
 		// Un `Map` nuevo y no `map.set` sobre el mismo: Vue no rastrea las
@@ -699,6 +702,7 @@ export const useInstalacionStore = defineStore('instalacion', () => {
 		registro,
 		terminada,
 		fallo,
+		discoIntacto,
 		discoElegido,
 		discosUsables,
 		puedeAvanzar,
