@@ -285,6 +285,13 @@ fn correr(
     error_a: &Path,
     vigilancia: &Vigilancia,
 ) -> Result<bool, String> {
+    // Si ya se pidió cancelar, no se lanza nada: el resultado es la cancelación,
+    // no un error de que falta pacman. En un entorno sin pacman —el runner del
+    // CI, o un Debian/Fedora de desarrollo— el spawn fallaría y taparía el
+    // motivo real, y la cancelación es lo que de verdad pasó.
+    if vigilancia.cancelado.load(Ordering::SeqCst) {
+        return Err("la instalación se canceló".to_string());
+    }
     let archivo_salida =
         std::fs::File::create(salida_a).map_err(|e| format!("no se pudo escribir la salida: {e}"))?;
     let archivo_error =
