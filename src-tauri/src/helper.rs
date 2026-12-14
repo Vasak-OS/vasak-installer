@@ -409,6 +409,22 @@ fn version_archinstall() -> Option<String> {
     }
 }
 
+/// Traduce el resultado de la compuerta de espejos a lo que ve quien instala.
+///
+/// Una cancelación ya pedida se informa como tal, no como un espejo caído; el
+/// resto de los fallos dicen que no se tocó el disco. Separado de [`instalar`]
+/// para poder probar los tres caminos sin el flujo entero.
+fn mensaje_espejos(resultado: Result<(), String>, cancelado: bool) -> Result<(), String> {
+    match resultado {
+        Ok(()) => Ok(()),
+        Err(motivo) if cancelado => Err(motivo),
+        Err(motivo) => Err(format!(
+            "no se pudo sincronizar ningún espejo, así que no se tocó el disco: {motivo}. \
+             Revisá la conexión a internet o el mirrorlist y probá de nuevo."
+        )),
+    }
+}
+
 /// Corre la instalación de punta a punta.
 fn instalar(
     salida: &Salida,
@@ -624,18 +640,12 @@ fn instalar(
         cancelado,
         grupo,
     };
-    if let Err(motivo) =
-        conflictos::espejos_alcanzables(Path::new(DIR_TRABAJO), &vigilancia_espejos)
-    {
-        // Una cancelación se informa como tal, no como un espejo caído.
-        if cancelado.load(Ordering::SeqCst) {
-            return Err(motivo);
-        }
-        return Err(format!(
-            "no se pudo sincronizar ningún espejo, así que no se tocó el disco: {motivo}. \
-             Revisá la conexión a internet o el mirrorlist y probá de nuevo."
-        ));
-    }
+    // Una cancelación se informa como tal, no como un espejo caído: ver
+    // [`mensaje_espejos`].
+    mensaje_espejos(
+        conflictos::espejos_alcanzables(Path::new(DIR_TRABAJO), &vigilancia_espejos),
+        cancelado.load(Ordering::SeqCst),
+    )?;
 
     // ── Que los paquetes se puedan instalar juntos ─────────────────────────
     //
@@ -949,6 +959,31 @@ mod tests {
         // `$6$` + sal + `$` + hash. Más corto que esto significa que openssl
         // devolvió otra cosa.
         assert!(hash.len() > 20, "salió «{hash}»");
+    }
+
+    #[test]
+    fn la_compuerta_de_espejos_ok_pasa_sin_cambios() {
+        assert_eq!(mensaje_espejos(Ok(()), false), Ok(()));
+        assert_eq!(mensaje_espejos(Ok(()), true), Ok(()));
+    }
+
+    #[test]
+    fn una_cancelacion_se_informa_cruda_y_no_como_espejo_caido() {
+        assert_eq!(
+            mensaje_espejos(Err("m".to_string()), true),
+            Err("m".to_string())
+        );
+    }
+
+    #[test]
+    fn un_espejo_caido_dice_que_no_se_toco_el_disco() {
+        let e = mensaje_espejos(Err("TLS EOF".to_string()), false).unwrap_err();
+        assert!(
+            e.starts_with("no se pudo sincronizar ningún espejo"),
+            "salió «{e}»"
+        );
+        assert!(e.contains("no se tocó el disco"), "salió «{e}»");
+        assert!(e.contains("TLS EOF"), "salió «{e}»");
     }
 
     #[test]
