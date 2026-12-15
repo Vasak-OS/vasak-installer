@@ -32,6 +32,7 @@
 //! nombre virtual que el otro ocupa. Es la misma regla que aplica pacman.
 
 use std::collections::BTreeSet;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -476,6 +477,71 @@ fn interpretar_sync(
         Ok(false) => Err(leer_error()),
         Err(motivo) => Err(motivo),
     }
+}
+
+/// El espacio libre mínimo que la capa escribible del medio en vivo necesita
+/// para instalar sin quedarse sin lugar a mitad de camino.
+///
+/// La raíz del ISO es un tmpfs chico —archiso lo limita a 256M por defecto; el
+/// perfil lo sube con `cow_spacesize`—. Ahí van las bases de pacman, los logs y
+/// los temporales de archinstall mientras corre. Si al empezar ya queda menos
+/// que esto, el riesgo real es `OSError: [Errno 28] No space left on device` y
+/// la instalación colgada en «instalando el sistema base». 300 MiB cubren esas
+/// escrituras con margen, y un medio en vivo sano arranca con mucho más.
+const MINIMO_LIBRE: u64 = 300 * 1024 * 1024;
+
+/// La compuerta de espacio, hermana de [`espejos_alcanzables`]: frena antes de
+/// formatear si la capa escribible del medio en vivo está por llenarse.
+///
+/// Sólo mira el espacio libre de `raiz` —la raíz del medio en vivo, donde el
+/// instalador y pacman escriben—. **Si no se puede medir, deja pasar**: es una
+/// red de seguridad contra el cuelgue por ENOSPC, no una barrera dura, y un
+/// `statvfs` que falla no puede dejar a nadie sin poder instalar.
+pub fn espacio_suficiente(raiz: &Path) -> Result<(), String> {
+    decidir_espacio(espacio_disponible(raiz), MINIMO_LIBRE)
+}
+
+/// Decide a partir de una medición ya tomada: `None` —no se pudo medir— deja
+/// pasar; `Some(libres)` lo resuelve [`evaluar_espacio`]. Pura, para probar los
+/// dos caminos con una medición controlada, sin tocar `/` ni medir dos veces.
+fn decidir_espacio(medicion: Option<u64>, minimo: u64) -> Result<(), String> {
+    match medicion {
+        Some(libres) => evaluar_espacio(libres, minimo),
+        None => Ok(()),
+    }
+}
+
+/// Decide si alcanza el espacio. Pura: función de los bytes libres y el mínimo,
+/// separada para probar los dos caminos sin tocar ningún filesystem.
+fn evaluar_espacio(libres: u64, minimo: u64) -> Result<(), String> {
+    if libres >= minimo {
+        return Ok(());
+    }
+    Err(format!(
+        "poco espacio en el medio en vivo: {} MiB libres, y hacen falta al menos \
+         {} MiB. La instalación se quedaría sin espacio y se colgaría. Reiniciá y \
+         agregá `cow_spacesize=2G` en el menú de arranque, o usá un ISO más nuevo.",
+        libres / 1024 / 1024,
+        minimo / 1024 / 1024,
+    ))
+}
+
+/// Bytes libres en el filesystem de `dir`, o `None` si no se pueden leer.
+///
+/// `statvfs` sobre la raíz del medio en vivo (overlayfs) informa la capa
+/// escribible —el tmpfs de `cow_spacesize`—, que es justo la que se llena.
+fn espacio_disponible(dir: &Path) -> Option<u64> {
+    let ruta = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SEGURIDAD: `statvfs` sólo lee metadatos del filesystem de `ruta`; no
+    // escribe nada ni toma memoria del proceso.
+    let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(ruta.as_ptr(), &mut info) } != 0 {
+        return None;
+    }
+    // `f_bavail` está en unidades de `f_frsize`: bloques disponibles para quien
+    // no es root. El helper es root, pero tmpfs no reserva bloques, así que da
+    // lo mismo y éste es el número conservador.
+    Some(info.f_bavail as u64 * info.f_frsize as u64)
 }
 
 /// El trabajo de [`revisar`], sin la limpieza.
@@ -1112,5 +1178,68 @@ Replaces        : None
             choque.to_string(),
             "jack2 y pipewire-jack no pueden convivir (por «jack»)"
         );
+    }
+
+    #[test]
+    fn con_menos_espacio_del_minimo_frena_y_guia_a_cow_spacesize() {
+        let minimo = 300 * 1024 * 1024;
+        let e = evaluar_espacio(minimo - 1, minimo).unwrap_err();
+        assert!(e.contains("cow_spacesize"), "salió «{e}»");
+        assert!(e.contains("299 MiB libres"), "salió «{e}»");
+        assert!(e.contains("300 MiB"), "salió «{e}»");
+        assert!(evaluar_espacio(0, minimo).is_err());
+    }
+
+    #[test]
+    fn con_justo_el_minimo_o_mas_espacio_deja_pasar() {
+        let minimo = 300 * 1024 * 1024;
+        assert_eq!(evaluar_espacio(minimo, minimo), Ok(()));
+        assert_eq!(evaluar_espacio(minimo + 1, minimo), Ok(()));
+        assert_eq!(evaluar_espacio(u64::MAX, minimo), Ok(()));
+    }
+
+    #[test]
+    fn el_espacio_libre_de_la_raiz_se_puede_medir() {
+        // Cero bytes libres también es una medición válida: sólo importa que `statvfs` responda.
+        assert!(espacio_disponible(Path::new("/")).is_some());
+    }
+
+    #[test]
+    fn una_ruta_que_no_se_puede_medir_no_cuenta_como_espacio() {
+        assert_eq!(
+            espacio_disponible(Path::new("/no/existe/para/nada/vasak")),
+            None
+        );
+        // Un NUL en la ruta no entra en un `CString`.
+        assert_eq!(espacio_disponible(Path::new("/a\0b")), None);
+    }
+
+    #[test]
+    fn si_no_se_puede_medir_el_espacio_la_compuerta_deja_pasar() {
+        assert_eq!(
+            espacio_suficiente(Path::new("/no/existe/para/nada/vasak")),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn con_una_medicion_por_debajo_del_minimo_la_decision_frena() {
+        let e = decidir_espacio(Some(MINIMO_LIBRE - 1), MINIMO_LIBRE).unwrap_err();
+        assert!(e.contains("cow_spacesize"), "salió «{e}»");
+        assert!(decidir_espacio(Some(0), MINIMO_LIBRE).is_err());
+    }
+
+    #[test]
+    fn con_una_medicion_de_justo_el_minimo_o_mas_la_decision_deja_pasar() {
+        assert_eq!(decidir_espacio(Some(MINIMO_LIBRE), MINIMO_LIBRE), Ok(()));
+        assert_eq!(
+            decidir_espacio(Some(MINIMO_LIBRE + 1), MINIMO_LIBRE),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn sin_medicion_la_decision_deja_pasar() {
+        assert_eq!(decidir_espacio(None, MINIMO_LIBRE), Ok(()));
     }
 }

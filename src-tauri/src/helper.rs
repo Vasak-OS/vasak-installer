@@ -457,6 +457,22 @@ fn compuerta_espejos(
     )
 }
 
+/// La compuerta de espacio de [`instalar`], aparte para poder probarla.
+///
+/// Mira el espacio libre de `raiz` —la raíz del medio en vivo, donde el
+/// instalador y pacman escriben sus bases, logs y temporales— con
+/// [`conflictos::espacio_suficiente`]. En un equipo de prueba, con lugar de
+/// sobra, da `Ok`; el camino de poco espacio lo prueba `evaluar_espacio` sin
+/// filesystem de por medio.
+fn compuerta_espacio(salida: &Salida, raiz: &Path) -> Result<(), String> {
+    log(
+        salida,
+        Nivel::Info,
+        "comprobando que haya espacio en el medio en vivo…",
+    );
+    conflictos::espacio_suficiente(raiz)
+}
+
 /// Corre la instalación de punta a punta.
 fn instalar(
     salida: &Salida,
@@ -654,6 +670,16 @@ fn instalar(
             respaldo
         }
     };
+
+    // ── Que haya lugar en el medio en vivo ─────────────────────────────────
+    //
+    // La capa escribible del ISO es un tmpfs chico; si está por llenarse, la
+    // instalación se queda sin espacio a mitad de camino y se cuelga sin
+    // formatear nada visible —ENOSPC, aunque los paquetes vayan al disco
+    // destino—. Se mira antes que la de espejos: con el filesystem lleno, hasta
+    // el `pacman -Sy` de esa comprobación fallaría por espacio, y el aviso
+    // hablaría de un espejo que en realidad respondía.
+    compuerta_espacio(salida, Path::new("/"))?;
 
     // ── Que responda algún espejo ──────────────────────────────────────────
     //
@@ -1248,5 +1274,14 @@ mod tests {
         assert!(!dir.join("espejos").exists(), "quedó la raíz de prueba");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn la_compuerta_de_espacio_deja_pasar_cuando_no_se_puede_medir() {
+        let salida: Salida = Arc::new(Mutex::new(std::io::stdout()));
+        assert_eq!(
+            compuerta_espacio(&salida, Path::new("/vasak-no-existe-para-la-prueba")),
+            Ok(())
+        );
     }
 }
