@@ -60,7 +60,11 @@ pub struct Choque {
 
 impl std::fmt::Display for Choque {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} y {} no pueden convivir (por «{}»)", self.uno, self.otro, self.por)
+        write!(
+            f,
+            "{} y {} no pueden convivir (por «{}»)",
+            self.uno, self.otro, self.por
+        )
     }
 }
 
@@ -126,7 +130,11 @@ pub fn leer_fichas(salida: &str) -> Vec<Ficha> {
         let continuacion = linea.starts_with(char::is_whitespace);
         if continuacion {
             if !campo.is_empty() {
-                let destino = if campo == "provee" { &mut provee } else { &mut conflictos };
+                let destino = if campo == "provee" {
+                    &mut provee
+                } else {
+                    &mut conflictos
+                };
                 sumar(destino, linea);
             }
             continue;
@@ -202,9 +210,15 @@ pub fn choques(fichas: &[Ficha]) -> Vec<Choque> {
 
     let mut duenos: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
     for ficha in &unicas {
-        duenos.entry(ficha.nombre.as_str()).or_default().push(ficha.nombre.as_str());
+        duenos
+            .entry(ficha.nombre.as_str())
+            .or_default()
+            .push(ficha.nombre.as_str());
         for provisto in &ficha.provee {
-            duenos.entry(nombre_solo(provisto)).or_default().push(ficha.nombre.as_str());
+            duenos
+                .entry(nombre_solo(provisto))
+                .or_default()
+                .push(ficha.nombre.as_str());
         }
     }
 
@@ -285,8 +299,15 @@ fn correr(
     error_a: &Path,
     vigilancia: &Vigilancia,
 ) -> Result<bool, String> {
-    let archivo_salida =
-        std::fs::File::create(salida_a).map_err(|e| format!("no se pudo escribir la salida: {e}"))?;
+    // Si ya se pidió cancelar, no se lanza nada: el resultado es la cancelación,
+    // no un error de que falta pacman. En un entorno sin pacman —el runner del
+    // CI, o un Debian/Fedora de desarrollo— el spawn fallaría y taparía el
+    // motivo real, y la cancelación es lo que de verdad pasó.
+    if vigilancia.cancelado.load(Ordering::SeqCst) {
+        return Err("la instalación se canceló".to_string());
+    }
+    let archivo_salida = std::fs::File::create(salida_a)
+        .map_err(|e| format!("no se pudo escribir la salida: {e}"))?;
     let archivo_error =
         std::fs::File::create(error_a).map_err(|e| format!("no se pudo escribir el error: {e}"))?;
 
@@ -298,7 +319,9 @@ fn correr(
         // bajando archivos, y matando sólo al padre seguirían tirando de la red.
         .process_group(0);
 
-    let mut hijo = comando.spawn().map_err(|e| format!("no se pudo ejecutar pacman: {e}"))?;
+    let mut hijo = comando
+        .spawn()
+        .map_err(|e| format!("no se pudo ejecutar pacman: {e}"))?;
     let grupo = hijo.id() as i32;
     vigilancia.grupo.store(grupo, Ordering::SeqCst);
 
@@ -315,7 +338,10 @@ fn correr(
         }
         if empezo.elapsed() >= vigilancia.plazo {
             matar(grupo);
-            break Err(format!("pacman no contestó en {} s", vigilancia.plazo.as_secs()));
+            break Err(format!(
+                "pacman no contestó en {} s",
+                vigilancia.plazo.as_secs()
+            ));
         }
         std::thread::sleep(SONDEO);
     };
@@ -370,6 +396,88 @@ pub fn revisar(
     veredicto
 }
 
+/// ¿Responde algún espejo? — **comprobado antes de formatear.**
+///
+/// Lo primero que hace `pacstrap` es `pacman -Syy`: sincronizar las bases de los
+/// repositorios. Con el espejo caído muere ahí —pero para entonces el disco ya
+/// está formateado, y el error queda enterrado en el registro de archinstall—.
+/// Esto corre el mismo `pacman -Sy` antes, con el disco todavía intacto.
+///
+/// A diferencia de [`revisar`], **un fallo acá sí frena la instalación**: sin un
+/// espejo que responda no hay nada que instalar, así que seguir sólo garantiza un
+/// disco en blanco. Sólo comprueba que las bases se bajen; que después cada
+/// paquete esté y pueda convivir lo miran la resolución y [`revisar`].
+///
+/// shortcut: vuelve a sincronizar lo que [`revisar`] sincroniza enseguida
+/// después; en el camino feliz son unos segundos sobre tmpfs, y en el que
+/// importa —sin espejo— esto corta antes de que `revisar` llegue a correr. Si la
+/// doble sincronización llega a molestar, unificar las dos en una sola base.
+///
+/// `config` apunta a un `pacman.conf` propio —un espejo muerto, en la prueba de
+/// integración— en vez del del sistema. En producción es `None`.
+pub fn espejos_alcanzables(
+    dir: &Path,
+    config: Option<&Path>,
+    vigilancia: &Vigilancia,
+) -> Result<(), String> {
+    sincronizar(dir, config, vigilancia)
+}
+
+/// El trabajo de [`espejos_alcanzables`], con una costura para las pruebas.
+///
+/// `config` deja apuntar a un `pacman.conf` propio —un espejo muerto, en las
+/// pruebas— en vez del del sistema. En producción es `None`.
+fn sincronizar(dir: &Path, config: Option<&Path>, vigilancia: &Vigilancia) -> Result<(), String> {
+    let raiz = dir.join("espejos");
+    let db = raiz.join("var/lib/pacman");
+    let _ = std::fs::remove_dir_all(&raiz);
+    std::fs::create_dir_all(&db).map_err(|e| format!("no se pudo crear {}: {e}", db.display()))?;
+
+    let error = raiz.join("sync.err");
+    let mut comando = Command::new("pacman");
+    comando
+        .arg("-Sy")
+        .arg("--dbpath")
+        .arg(&db)
+        .arg("--noconfirm");
+    if let Some(config) = config {
+        comando.arg("--config").arg(config);
+    }
+    let resultado = correr(comando, &raiz.join("sync.out"), &error, vigilancia);
+
+    // El error se lee antes de borrar la raíz: `pacman` escribe ahí el motivo
+    // real —el TLS EOF del espejo, por ejemplo—, que es lo que hay que mostrar.
+    // El cierre sólo se evalúa en `Ok(false)`: ver [`interpretar_sync`].
+    let veredicto = interpretar_sync(resultado, || {
+        std::fs::read_to_string(&error)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    });
+
+    // Las bases bajadas son decenas de MiB en tmpfs: se borran pase lo que pase,
+    // igual que en [`revisar`].
+    let _ = std::fs::remove_dir_all(&raiz);
+    veredicto
+}
+
+/// Traduce el resultado de [`correr`] a un veredicto de sincronización.
+///
+/// `leer_error` da el stderr de `pacman`, y **sólo se lo llama en `Ok(false)`**
+/// —pacman corrió y salió con error—: leer el archivo en los otros casos sería
+/// trabajo al pepe. Es la parte con lógica, separada para poder probar los tres
+/// caminos sin pacman ni privilegios.
+fn interpretar_sync(
+    resultado: Result<bool, String>,
+    leer_error: impl FnOnce() -> String,
+) -> Result<(), String> {
+    match resultado {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(leer_error()),
+        Err(motivo) => Err(motivo),
+    }
+}
+
 /// El trabajo de [`revisar`], sin la limpieza.
 ///
 /// Separado para que la raíz de prueba se borre por los dos caminos sin repetir
@@ -417,7 +525,11 @@ fn veredicto(
 /// no que el paquete sea raro.
 fn faltantes<'n>(nombres: &'n [String], fichas: &[Ficha]) -> Vec<&'n str> {
     let descritos: BTreeSet<&str> = fichas.iter().map(|f| f.nombre.as_str()).collect();
-    nombres.iter().map(String::as_str).filter(|n| !descritos.contains(n)).collect()
+    nombres
+        .iter()
+        .map(String::as_str)
+        .filter(|n| !descritos.contains(n))
+        .collect()
 }
 
 /// Unos pocos nombres para el mensaje, no los seiscientos.
@@ -429,7 +541,11 @@ fn muestra(nombres: &[&str]) -> String {
     if nombres.len() <= TOPE {
         return nombres.join(", ");
     }
-    format!("{} y {} más", nombres[..TOPE].join(", "), nombres.len() - TOPE)
+    format!(
+        "{} y {} más",
+        nombres[..TOPE].join(", "),
+        nombres.len() - TOPE
+    )
 }
 
 /// Los nombres de todo lo que se instalaría, dependencias incluidas.
@@ -493,8 +609,12 @@ fn copiar_base(db: &Path) -> Result<(), String> {
     let destino = db.join("sync");
     std::fs::create_dir_all(&destino).map_err(|e| e.to_string())?;
 
-    let entradas = std::fs::read_dir(origen)
-        .map_err(|e| format!("no hay base de datos sincronizada en {}: {e}", origen.display()))?;
+    let entradas = std::fs::read_dir(origen).map_err(|e| {
+        format!(
+            "no hay base de datos sincronizada en {}: {e}",
+            origen.display()
+        )
+    })?;
     let mut copiados = 0;
     for entrada in entradas.flatten() {
         if entrada.path().is_file() {
@@ -544,13 +664,17 @@ fn describir(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// Una vigilancia para los tests: plazo corto, sin cancelación pedida.
     ///
     /// Devuelve también los dos átomos, porque `Vigilancia` los presta y tienen
     /// que vivir tanto como ella.
     fn vigilancia() -> (Box<AtomicBool>, Box<AtomicI32>) {
-        (Box::new(AtomicBool::new(false)), Box::new(AtomicI32::new(0)))
+        (
+            Box::new(AtomicBool::new(false)),
+            Box::new(AtomicI32::new(0)),
+        )
     }
 
     fn ficha(nombre: &str, provee: &[&str], conflictos: &[&str]) -> Ficha {
@@ -626,7 +750,11 @@ Replaces        : None
     fn el_mismo_paquete_en_dos_repositorios_se_lee_dos_veces_y_no_choca() {
         // `pacman -Si jack2` con el paquete en `extra` y en un repo de CachyOS
         // lo imprime dos veces seguidas. Chocaría consigo mismo por `jack`.
-        let texto = format!("{}\n{}", SALIDA.split("\n\n").next().unwrap(), SALIDA.split("\n\n").next().unwrap());
+        let texto = format!(
+            "{}\n{}",
+            SALIDA.split("\n\n").next().unwrap(),
+            SALIDA.split("\n\n").next().unwrap()
+        );
         let fichas = leer_fichas(&texto);
 
         assert_eq!(fichas.len(), 2, "las dos entradas se leen");
@@ -723,7 +851,10 @@ Replaces        : None
         let nombres = vec!["jack2".to_string(), "pipewire-jack".to_string()];
 
         assert_eq!(faltantes(&nombres, &[]), vec!["jack2", "pipewire-jack"]);
-        assert_eq!(faltantes(&nombres, &leer_fichas(SALIDA)), Vec::<&str>::new());
+        assert_eq!(
+            faltantes(&nombres, &leer_fichas(SALIDA)),
+            Vec::<&str>::new()
+        );
     }
 
     #[test]
@@ -758,8 +889,16 @@ Replaces        : None
         std::fs::create_dir_all(&dir).expect("crear el directorio de prueba");
 
         let (cancelado, grupo) = vigilancia();
-        let v = Vigilancia { plazo: Duration::from_secs(30), cancelado: &cancelado, grupo: &grupo };
-        let _ = revisar(&["este-paquete-no-existe-en-ningun-repositorio".to_string()], &dir, &v);
+        let v = Vigilancia {
+            plazo: Duration::from_secs(30),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
+        let _ = revisar(
+            &["este-paquete-no-existe-en-ningun-repositorio".to_string()],
+            &dir,
+            &v,
+        );
 
         assert!(!dir.join("resolucion").exists(), "quedó la raíz de prueba");
         let _ = std::fs::remove_dir_all(&dir);
@@ -776,14 +915,25 @@ Replaces        : None
 
         let (cancelado, grupo) = vigilancia();
         cancelado.store(true, Ordering::SeqCst);
-        let v = Vigilancia { plazo: Duration::from_secs(60), cancelado: &cancelado, grupo: &grupo };
+        let v = Vigilancia {
+            plazo: Duration::from_secs(60),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
 
         let empezo = Instant::now();
         let resultado = revisar(&["vasakos-desktop".to_string()], &dir, &v);
 
-        assert!(resultado.is_err(), "una cancelación no puede dar un veredicto");
+        assert!(
+            resultado.is_err(),
+            "una cancelación no puede dar un veredicto"
+        );
         // Sin esperar los 60 s del plazo ni lo que tarde la sincronización.
-        assert!(empezo.elapsed() < Duration::from_secs(10), "tardó {:?}", empezo.elapsed());
+        assert!(
+            empezo.elapsed() < Duration::from_secs(10),
+            "tardó {:?}",
+            empezo.elapsed()
+        );
         // Y el grupo queda en cero: un número que ya no es de nadie podría ser
         // el de otro proceso que reutilizó el pid.
         assert_eq!(grupo.load(Ordering::SeqCst), 0);
@@ -792,12 +942,160 @@ Replaces        : None
     }
 
     #[test]
+    fn cancelar_corta_la_comprobacion_de_espejos_enseguida() {
+        // Igual que con `revisar`: es antes de tocar el disco, cancelar tiene que
+        // ser gratis. No depende de root ni de la red: la cancelación se atiende
+        // antes de mirar a pacman.
+        let dir = std::env::temp_dir().join(format!("vasak-espejos-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("crear el directorio de prueba");
+
+        let (cancelado, grupo) = vigilancia();
+        cancelado.store(true, Ordering::SeqCst);
+        let v = Vigilancia {
+            plazo: Duration::from_secs(60),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
+
+        // Con la cancelación ya pedida corta antes de mirar a pacman, así que no
+        // hace falta un espejo de verdad: `None` es el `pacman.conf` del sistema.
+        let empezo = Instant::now();
+        let resultado = sincronizar(&dir, None, &v);
+
+        assert_eq!(resultado, Err("la instalación se canceló".to_string()));
+        assert!(
+            empezo.elapsed() < Duration::from_secs(10),
+            "tardó {:?}",
+            empezo.elapsed()
+        );
+        assert_eq!(grupo.load(Ordering::SeqCst), 0);
+        assert!(!dir.join("espejos").exists(), "quedó la raíz de prueba");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn espejos_alcanzables_cancelado_no_lanza_pacman_ni_deja_restos() {
+        // Es la puerta pública: con la cancelación ya pedida corta sin spawnear
+        // nada, así que anda también donde no hay pacman ni root.
+        let dir = std::env::temp_dir().join(format!("vasak-espejos-pub-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("crear el directorio de prueba");
+
+        let (cancelado, grupo) = vigilancia();
+        cancelado.store(true, Ordering::SeqCst);
+        let v = Vigilancia {
+            plazo: Duration::from_secs(60),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
+
+        assert_eq!(
+            espejos_alcanzables(&dir, None, &v),
+            Err("la instalación se canceló".to_string())
+        );
+        assert_eq!(grupo.load(Ordering::SeqCst), 0);
+        assert!(!dir.join("espejos").exists(), "quedó la raíz de prueba");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Un directorio propio para cada prueba de `correr`.
+    fn dir_de_prueba(nombre: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vasak-{nombre}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("crear el directorio de prueba");
+        dir
+    }
+
+    #[test]
+    fn correr_con_un_comando_que_falla_da_ok_false() {
+        // `sh` existe en cualquier runner: ejercita el camino real de lanzar,
+        // esperar y dejar el stderr en el archivo, sin pacman ni root.
+        let dir = dir_de_prueba("correr-falla");
+        let (cancelado, grupo) = vigilancia();
+        let v = Vigilancia {
+            plazo: Duration::from_secs(60),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
+        let mut comando = Command::new("sh");
+        comando.arg("-c").arg("echo 'TLS EOF' 1>&2; exit 1");
+        let error = dir.join("sync.err");
+
+        let resultado = correr(comando, &dir.join("sync.out"), &error, &v);
+
+        assert_eq!(resultado, Ok(false));
+        let texto = std::fs::read_to_string(&error).expect("leer el error");
+        assert!(texto.contains("TLS EOF"), "el error fue {texto:?}");
+        // Al terminar deja el grupo en cero: no apunta a un proceso ya muerto.
+        assert_eq!(grupo.load(Ordering::SeqCst), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn correr_con_un_comando_que_anda_da_ok_true() {
+        let dir = dir_de_prueba("correr-anda");
+        let (cancelado, grupo) = vigilancia();
+        let v = Vigilancia {
+            plazo: Duration::from_secs(60),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
+        let mut comando = Command::new("sh");
+        comando.arg("-c").arg("exit 0");
+
+        let resultado = correr(comando, &dir.join("sync.out"), &dir.join("sync.err"), &v);
+
+        assert_eq!(resultado, Ok(true));
+        assert_eq!(grupo.load(Ordering::SeqCst), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn la_sincronizacion_exitosa_no_lee_el_error() {
+        let leido = std::cell::Cell::new(false);
+        let r = interpretar_sync(Ok(true), || {
+            leido.set(true);
+            "no debería leerse".into()
+        });
+        assert_eq!(r, Ok(()));
+        assert!(!leido.get(), "se leyó el error en un éxito");
+    }
+
+    #[test]
+    fn la_sincronizacion_fallida_devuelve_el_stderr_de_pacman() {
+        let leido = std::cell::Cell::new(0);
+        let r = interpretar_sync(Ok(false), || {
+            leido.set(leido.get() + 1);
+            "TLS EOF".into()
+        });
+        assert_eq!(r, Err("TLS EOF".to_string()));
+        assert_eq!(leido.get(), 1, "el cierre se llama una sola vez");
+    }
+
+    #[test]
+    fn un_error_al_correr_pacman_pasa_tal_cual_sin_leer_el_error() {
+        let leido = std::cell::Cell::new(false);
+        let r = interpretar_sync(Err("x".to_string()), || {
+            leido.set(true);
+            "no debería leerse".into()
+        });
+        assert_eq!(r, Err("x".to_string()));
+        assert!(!leido.get(), "se leyó el error en un Err");
+    }
+
+    #[test]
     fn sin_paquetes_no_hay_nada_que_comprobar() {
         // Y no se arma ninguna raíz de prueba: el directorio no existe, así que
         // si intentara crearla, esto fallaría.
         let inexistente = Path::new("/no/existe/este/directorio");
         let (cancelado, grupo) = vigilancia();
-        let v = Vigilancia { plazo: Duration::from_secs(1), cancelado: &cancelado, grupo: &grupo };
+        let v = Vigilancia {
+            plazo: Duration::from_secs(1),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
 
         assert_eq!(revisar(&[], inexistente, &v), Ok(Vec::new()));
     }
@@ -816,4 +1114,3 @@ Replaces        : None
         );
     }
 }
-

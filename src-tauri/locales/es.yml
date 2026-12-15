@@ -423,6 +423,9 @@ instalacion:
   falloTexto: >-
     El disco quedó a medias: no tiene el sistema nuevo ni lo que había antes. El
     registro de abajo dice dónde se cortó.
+  falloTextoIntacto: >-
+    No se tocó el disco: tu equipo quedó igual que antes. Mirá el detalle de
+    abajo, resolvé lo que haga falta y volvé a intentar.
   falloDetalleTitulo: Detalle del error
   falloRegistroCompleto: El registro completo está en /var/log/archinstall/install.log
   ayudanteCaidoTitulo: Se perdió el proceso privilegiado

@@ -168,14 +168,18 @@ onMounted(async () => {
 		await listen<LineaRegistro>('instalacion://registro', (evento) => {
 			store.anotarRegistro(evento.payload);
 		}),
-		await listen<{ ok: boolean; error: string | null }>('instalacion://fin', (evento) => {
-			if (evento.payload.ok) {
-				store.terminada = true;
-				goTo('fin');
-			} else {
-				store.fallo = evento.payload.error ?? t('errores.desconocido');
+		await listen<{ ok: boolean; error: string | null; disco_intacto: boolean }>(
+			'instalacion://fin',
+			(evento) => {
+				if (evento.payload.ok) {
+					store.terminada = true;
+					goTo('fin');
+				} else {
+					store.fallo = evento.payload.error ?? t('errores.desconocido');
+					store.discoIntacto = evento.payload.disco_intacto;
+				}
 			}
-		}),
+		),
 		await listen('instalacion://ayudante-caido', () => {
 			store.ayudanteListo = false;
 			// Sólo es un fallo si la instalación estaba en marcha. El ayudante
