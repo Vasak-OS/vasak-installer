@@ -498,8 +498,15 @@ const MINIMO_LIBRE: u64 = 300 * 1024 * 1024;
 /// red de seguridad contra el cuelgue por ENOSPC, no una barrera dura, y un
 /// `statvfs` que falla no puede dejar a nadie sin poder instalar.
 pub fn espacio_suficiente(raiz: &Path) -> Result<(), String> {
-    match espacio_disponible(raiz) {
-        Some(libres) => evaluar_espacio(libres, MINIMO_LIBRE),
+    decidir_espacio(espacio_disponible(raiz), MINIMO_LIBRE)
+}
+
+/// Decide a partir de una medición ya tomada: `None` —no se pudo medir— deja
+/// pasar; `Some(libres)` lo resuelve [`evaluar_espacio`]. Pura, para probar los
+/// dos caminos con una medición controlada, sin tocar `/` ni medir dos veces.
+fn decidir_espacio(medicion: Option<u64>, minimo: u64) -> Result<(), String> {
+    match medicion {
+        Some(libres) => evaluar_espacio(libres, minimo),
         None => Ok(()),
     }
 }
@@ -1216,12 +1223,23 @@ Replaces        : None
     }
 
     #[test]
-    fn la_compuerta_concuerda_con_lo_que_mide() {
-        // No supone nada del equipo: la compuerta tiene que coincidir con lo medido.
-        let esperado = match espacio_disponible(Path::new("/")) {
-            Some(libres) => evaluar_espacio(libres, MINIMO_LIBRE),
-            None => Ok(()),
-        };
-        assert_eq!(espacio_suficiente(Path::new("/")).is_ok(), esperado.is_ok());
+    fn con_una_medicion_por_debajo_del_minimo_la_decision_frena() {
+        let e = decidir_espacio(Some(MINIMO_LIBRE - 1), MINIMO_LIBRE).unwrap_err();
+        assert!(e.contains("cow_spacesize"), "salió «{e}»");
+        assert!(decidir_espacio(Some(0), MINIMO_LIBRE).is_err());
+    }
+
+    #[test]
+    fn con_una_medicion_de_justo_el_minimo_o_mas_la_decision_deja_pasar() {
+        assert_eq!(decidir_espacio(Some(MINIMO_LIBRE), MINIMO_LIBRE), Ok(()));
+        assert_eq!(
+            decidir_espacio(Some(MINIMO_LIBRE + 1), MINIMO_LIBRE),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn sin_medicion_la_decision_deja_pasar() {
+        assert_eq!(decidir_espacio(None, MINIMO_LIBRE), Ok(()));
     }
 }
