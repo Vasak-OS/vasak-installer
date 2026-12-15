@@ -1193,8 +1193,8 @@ Replaces        : None
 
     #[test]
     fn el_espacio_libre_de_la_raiz_se_puede_medir() {
-        let libres = espacio_disponible(Path::new("/")).expect("statvfs sobre / tendría que andar");
-        assert!(libres > 0);
+        // Cero bytes libres también es una medición válida: sólo importa que `statvfs` responda.
+        assert!(espacio_disponible(Path::new("/")).is_some());
     }
 
     #[test]
@@ -1216,7 +1216,12 @@ Replaces        : None
     }
 
     #[test]
-    fn la_raiz_con_lugar_pasa_la_compuerta_de_espacio() {
-        assert_eq!(espacio_suficiente(Path::new("/")), Ok(()));
+    fn la_compuerta_concuerda_con_lo_que_mide() {
+        // No supone nada del equipo: la compuerta tiene que coincidir con lo medido.
+        let esperado = match espacio_disponible(Path::new("/")) {
+            Some(libres) => evaluar_espacio(libres, MINIMO_LIBRE),
+            None => Ok(()),
+        };
+        assert_eq!(espacio_suficiente(Path::new("/")).is_ok(), esperado.is_ok());
     }
 }

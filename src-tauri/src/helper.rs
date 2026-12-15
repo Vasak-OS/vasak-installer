@@ -1277,8 +1277,11 @@ mod tests {
     }
 
     #[test]
-    fn la_compuerta_de_espacio_deja_pasar_la_raiz_con_lugar() {
+    fn la_compuerta_de_espacio_deja_pasar_cuando_no_se_puede_medir() {
         let salida: Salida = Arc::new(Mutex::new(std::io::stdout()));
-        assert_eq!(compuerta_espacio(&salida, Path::new("/")), Ok(()));
+        assert_eq!(
+            compuerta_espacio(&salida, Path::new("/vasak-no-existe-para-la-prueba")),
+            Ok(())
+        );
     }
 }
