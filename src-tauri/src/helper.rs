@@ -452,7 +452,7 @@ fn compuerta_espejos(
         grupo,
     };
     mensaje_espejos(
-        conflictos::espejos_alcanzables(dir, &vigilancia),
+        conflictos::espejos_alcanzables(dir, None, &vigilancia),
         cancelado.load(Ordering::SeqCst),
     )
 }
