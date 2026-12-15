@@ -1005,41 +1005,64 @@ mod tests {
         }
     }
 
-    /// El disco montado tiene que salir marcado en uso y con sus particiones.
+    /// El disco cuya partición está montada tiene que salir en uso y con sus
+    /// particiones.
     ///
     /// Éste es el test que agarró el bug serio: `lsblk --json` **sin `--tree`**
     /// devuelve las particiones como hermanas del disco, no anidadas, así que
     /// leer `children` daba todo disco sin particiones. Con eso, el disco del
     /// que se arrancó no figuraba en uso —el disco no está montado, lo está su
     /// partición— y el instalador lo habría ofrecido para formatear.
+    ///
+    /// Es hermético: usa una salida fija en la forma plana, con las particiones
+    /// asociadas por `pkname`. Antes corría `sondear_discos()` contra el equipo
+    /// y afirmaba que todo disco en uso tenía particiones, lo cual es falso
+    /// para un disco entero montado sin tabla de particiones (pasa en los
+    /// runners de CI).
     #[test]
-    fn el_disco_montado_sale_en_uso_y_con_sus_particiones() {
-        let Ok(discos) = sondear_discos() else {
-            return;
-        };
-        // En un contenedor la raíz suele ser un `overlay` sin disco detrás, así
-        // que no hay ninguno en uso y no hay nada que comprobar. En una máquina
-        // de verdad sí lo hay, y ahí este test es el que agarra el bug del
-        // anidamiento de `lsblk`.
-        let en_uso: Vec<&Disco> = discos.iter().filter(|d| d.en_uso).collect();
-        if en_uso.is_empty() {
-            return;
-        }
-        for d in en_uso {
-            assert!(
-                !d.particiones.is_empty(),
-                "{} salió en uso pero sin particiones",
-                d.ruta
-            );
-            // Y cada partición pertenece a su disco, no a otro.
-            for p in &d.particiones {
-                assert!(
-                    p.ruta.starts_with(&d.ruta),
-                    "{} no es partición de {}",
-                    p.ruta,
-                    d.ruta
-                );
+    fn el_disco_con_una_particion_montada_sale_en_uso_y_con_sus_particiones() {
+        let json = serde_json::json!({ "blockdevices": [
+            {
+                "path": "/dev/sda", "pkname": null, "type": "disk",
+                "size": 500u64 * 1024 * 1024 * 1024, "model": "Prueba",
+                "rota": false, "log-sec": 512, "fstype": null, "label": null,
+                "mountpoints": [null], "start": null, "partn": null,
+                "parttype": null
+            },
+            {
+                "path": "/dev/sda1", "pkname": "sda", "type": "part",
+                "size": 512u64 * 1024 * 1024, "model": null, "rota": false,
+                "log-sec": 512, "fstype": "vfat", "label": null,
+                "mountpoints": ["/boot/efi"], "start": 2048, "partn": 1,
+                "parttype": null
+            },
+            {
+                "path": "/dev/sda2", "pkname": "sda", "type": "part",
+                "size": 100u64 * 1024 * 1024 * 1024, "model": null,
+                "rota": false, "log-sec": 512, "fstype": "ext4", "label": null,
+                "mountpoints": ["/"], "start": 1050624, "partn": 2,
+                "parttype": null
             }
+        ]});
+        let parseada: SalidaLsblk = serde_json::from_value(json).unwrap();
+        let discos = discos_desde(&parseada);
+
+        assert_eq!(discos.len(), 1);
+        let disco = &discos[0];
+        assert!(disco.en_uso, "{} debería salir en uso", disco.ruta);
+        assert!(
+            !disco.particiones.is_empty(),
+            "{} salió sin particiones",
+            disco.ruta
+        );
+        // Y cada partición pertenece a su disco, no a otro.
+        for p in &disco.particiones {
+            assert!(
+                p.ruta.starts_with(&disco.ruta),
+                "{} no es partición de {}",
+                p.ruta,
+                disco.ruta
+            );
         }
     }
 
