@@ -954,6 +954,172 @@ class EstiloDeLimine(unittest.TestCase):
         self.assertIn("/Entrada uno", texto)
 
 
+class WindowsYReconciliacionDeLimine(unittest.TestCase):
+    """Dual-boot con Windows y la config estática de archinstall.
+
+    El binario de Limine lee primero el `limine.conf` que archinstall deja a su
+    lado, no el nuestro: si no se quita, lo de VasakOS nunca llega al arranque.
+    Pero quitarlo sin tener una entrada de Linux propia dejaría sin arranque.
+    """
+
+    LINUX = "/Arch\n    protocol: linux\n    path: boot():/vmlinuz-linux\n"
+    EFI = "/Otro\n    protocol: efi\n    path: boot():/x.efi\n"
+    SOLO_WINDOWS = (
+        "# >>> VasakOS Windows (generado por el instalador; no editar) >>>\n"
+        "/Windows\n    protocol: efi_chainload\n"
+        "    path: boot():/EFI/Microsoft/Boot/bootmgfw.efi\n"
+        "# <<< VasakOS Windows <<<\n"
+    )
+
+    def setUp(self):
+        self.raiz = Path(tempfile.mkdtemp(prefix="vsk-recon-"))
+        self.eventos_previos = vasakos.RUTA_EVENTOS
+        vasakos.RUTA_EVENTOS = None
+
+    def tearDown(self):
+        vasakos.RUTA_EVENTOS = self.eventos_previos
+        shutil.rmtree(self.raiz, ignore_errors=True)
+
+    def _crear(self, relativo, contenido="x"):
+        ruta = self.raiz / relativo
+        ruta.parent.mkdir(parents=True, exist_ok=True)
+        ruta.write_text(contenido, encoding="utf-8")
+        return ruta
+
+    # ── Cableado en _configurar_limine ─────────────────────────────────────
+
+    def test_configurar_agrega_windows_y_retira_la_config_de_archinstall(self):
+        uuid = "1b2c3d4e-0000-4000-8000-aabbccddeeff"
+        self._crear("etc/fstab", f"UUID={uuid}\t/\text4\trw\t0 0\n")
+        self._crear("etc/mkinitcpio.conf", "HOOKS=(base udev block filesystems fsck)\n")
+        self._crear(vasakos.WINDOWS_EFI)
+        estaticas, binario, _bios = self._sembrar_archinstall()
+        conf = self.raiz / vasakos.LIMINE_CONF
+        linux = self.LINUX
+
+        class Falsa:
+            # `limine-update` genera el `limine.conf` con las entradas de Linux.
+            def arch_chroot(self, orden):
+                if orden == "limine-update":
+                    conf.write_text(linux, encoding="utf-8")
+
+        vasakos._configurar_limine(self.raiz, Falsa())
+
+        texto = conf.read_text(encoding="utf-8")
+        self.assertIn("/Windows", texto)
+        self.assertIn("/Arch", texto)
+        for ruta in estaticas:
+            self.assertFalse(ruta.exists(), f"{ruta} sobrevivió")
+        self.assertTrue(binario.exists())
+
+    # ── _conf_con_entrada_windows ──────────────────────────────────────────
+
+    def test_la_entrada_de_windows_va_al_final(self):
+        bloque = vasakos._bloque_windows()
+        texto = vasakos._conf_con_entrada_windows(self.LINUX, bloque)
+        self.assertTrue(texto.startswith(self.LINUX.strip()))
+        self.assertTrue(texto.rstrip("\n").endswith(vasakos.WIN_FIN))
+        self.assertIn("protocol: efi_chainload", texto)
+        self.assertIn(f"path: {vasakos.WINDOWS_EFI_EN_LIMINE}", texto)
+
+    def test_reaplicar_la_entrada_de_windows_no_la_duplica(self):
+        bloque = vasakos._bloque_windows()
+        una = vasakos._conf_con_entrada_windows(self.LINUX, bloque)
+        dos = vasakos._conf_con_entrada_windows(una, bloque)
+        self.assertEqual(una, dos)
+        self.assertEqual(dos.count(vasakos.WIN_INICIO), 1)
+
+    def test_reaplicar_mueve_la_entrada_vieja_al_final(self):
+        bloque = vasakos._bloque_windows()
+        viejo = bloque + "\n\n" + self.LINUX
+        texto = vasakos._conf_con_entrada_windows(viejo, bloque)
+        self.assertEqual(texto.count(vasakos.WIN_INICIO), 1)
+        self.assertTrue(texto.rstrip("\n").endswith(vasakos.WIN_FIN))
+        self.assertIn("/Arch", texto)
+
+    def test_la_entrada_de_windows_respeta_el_branding_de_arriba(self):
+        base = f"{vasakos.MARCA_INICIO}\ntimeout: 5\n{vasakos.MARCA_FIN}\n\n{self.LINUX}"
+        texto = vasakos._conf_con_entrada_windows(base, vasakos._bloque_windows())
+        self.assertTrue(texto.startswith(vasakos.MARCA_INICIO))
+        self.assertIn(vasakos.MARCA_FIN, texto)
+        self.assertLess(texto.index("/Arch"), texto.index("/Windows"))
+
+    # ── _agregar_entrada_windows ───────────────────────────────────────────
+
+    def test_agrega_windows_si_esta_bootmgfw(self):
+        conf = self._crear(vasakos.LIMINE_CONF, self.LINUX)
+        self._crear(vasakos.WINDOWS_EFI)
+        vasakos._agregar_entrada_windows(self.raiz)
+        texto = conf.read_text(encoding="utf-8")
+        self.assertIn("/Windows", texto)
+        self.assertIn("protocol: efi_chainload", texto)
+        self.assertIn("/Arch", texto)
+
+    def test_no_agrega_windows_sin_bootmgfw(self):
+        conf = self._crear(vasakos.LIMINE_CONF, self.LINUX)
+        vasakos._agregar_entrada_windows(self.raiz)
+        self.assertEqual(conf.read_text(encoding="utf-8"), self.LINUX)
+
+    def test_no_agrega_windows_si_falta_limine_conf(self):
+        self._crear(vasakos.WINDOWS_EFI)
+        vasakos._agregar_entrada_windows(self.raiz)
+        self.assertFalse((self.raiz / vasakos.LIMINE_CONF).exists())
+
+    # ── _tiene_entrada_arrancable ──────────────────────────────────────────
+
+    def test_protocolo_linux_es_arrancable(self):
+        self.assertTrue(vasakos._tiene_entrada_arrancable(self.LINUX))
+
+    def test_protocolo_efi_es_arrancable(self):
+        self.assertTrue(vasakos._tiene_entrada_arrancable(self.EFI))
+
+    def test_un_chainload_de_windows_no_es_arrancable(self):
+        self.assertFalse(vasakos._tiene_entrada_arrancable(self.SOLO_WINDOWS))
+
+    def test_texto_vacio_o_sin_protocolo_no_es_arrancable(self):
+        self.assertFalse(vasakos._tiene_entrada_arrancable(""))
+        self.assertFalse(vasakos._tiene_entrada_arrancable("timeout: 5\n/Algo\n"))
+
+    # ── _reconciliar_limine ────────────────────────────────────────────────
+
+    def _sembrar_archinstall(self):
+        estaticas = [self._crear(r, "estatica") for r in vasakos.LIMINE_CONF_ARCHINSTALL]
+        binario = self._crear("boot/EFI/arch-limine/BOOTX64.EFI", "bin")
+        bios = self._crear("boot/limine/limine-bios.sys", "bios")
+        return estaticas, binario, bios
+
+    def test_con_entrada_de_linux_borra_las_dos_estaticas_y_deja_el_binario(self):
+        self._crear(vasakos.LIMINE_CONF, self.LINUX)
+        estaticas, binario, bios = self._sembrar_archinstall()
+        vasakos._reconciliar_limine(self.raiz)
+        for ruta in estaticas:
+            self.assertFalse(ruta.exists(), f"{ruta} sobrevivió")
+        self.assertEqual(binario.read_text(), "bin")
+        self.assertEqual(bios.read_text(), "bios")
+        self.assertTrue((self.raiz / vasakos.LIMINE_CONF).is_file())
+
+    def test_borra_la_estatica_que_exista_si_solo_hay_una(self):
+        self._crear(vasakos.LIMINE_CONF, self.LINUX)
+        uefi = self._crear(vasakos.LIMINE_CONF_ARCHINSTALL[0], "estatica")
+        vasakos._reconciliar_limine(self.raiz)
+        self.assertFalse(uefi.exists())
+
+    def test_sin_limine_conf_propio_no_borra_nada(self):
+        estaticas, binario, bios = self._sembrar_archinstall()
+        vasakos._reconciliar_limine(self.raiz)
+        for ruta in estaticas + [binario, bios]:
+            self.assertTrue(ruta.exists(), f"{ruta} se borró")
+
+    def test_con_solo_la_entrada_de_windows_no_borra_nada(self):
+        # Guarda anti-brick: sin una entrada de Linux propia, la de archinstall
+        # es lo único que arranca.
+        self._crear(vasakos.LIMINE_CONF, self.SOLO_WINDOWS)
+        estaticas, binario, bios = self._sembrar_archinstall()
+        vasakos._reconciliar_limine(self.raiz)
+        for ruta in estaticas + [binario, bios]:
+            self.assertTrue(ruta.exists(), f"{ruta} se borró")
+
+
 class ContratoConArchinstall(unittest.TestCase):
     """Que archinstall pueda cargar el plugin y llamar sus ganchos.
 

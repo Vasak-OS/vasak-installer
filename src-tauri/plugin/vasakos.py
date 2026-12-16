@@ -674,10 +674,26 @@ MARCA_FIN = "# <<< VasakOS <<<"
 # **No es `/boot/limine.conf`**: en UEFI va en el subdirectorio del binario
 # (`EFI/arch-limine/`) y en BIOS en `/boot/limine/`. Se prueban las dos; `removable`
 # va en `false`, así que no se usa `EFI/BOOT/`.
+#
+# Y es también la config ESTÁTICA que hay que retirar al terminar (ver
+# `_reconciliar_limine`): el binario de Limine lee el primer `limine.conf` de su
+# volumen —justo éste, el del directorio del binario— antes que nuestro
+# `boot/limine.conf`. Si no se quita, nada de lo nuestro (cmdline con AppArmor,
+# instantáneas, estilo) llega al arranque.
 LIMINE_CONF_ARCHINSTALL = (
     "boot/EFI/arch-limine/limine.conf",
     "boot/limine/limine.conf",
 )
+
+# El `bootmgfw.efi` de un Windows instalado en la misma ESP. `FIND_BOOTLOADERS=yes`
+# de limine-entry-tool 1.41.0 no lo detecta —y listar «Windows Boot Manager» en
+# `BOOT_ORDER` no crea la entrada—, así que si está se agrega a mano una entrada de
+# chainload. `boot():` es la partición del `limine.conf`, la ESP compartida donde
+# Windows deja su cargador.
+WINDOWS_EFI = "boot/EFI/Microsoft/Boot/bootmgfw.efi"
+WINDOWS_EFI_EN_LIMINE = "boot():/EFI/Microsoft/Boot/bootmgfw.efi"
+WIN_INICIO = "# >>> VasakOS Windows (generado por el instalador; no editar) >>>"
+WIN_FIN = "# <<< VasakOS Windows <<<"
 
 
 def _cmdline_base_de_archinstall(destino):
@@ -916,6 +932,127 @@ def _escribir_branding_limine(destino):
     registrar("estilo de VasakOS aplicado al menú de Limine")
 
 
+# ── Entrada de Windows (dual-boot) ───────────────────────────────────────────
+#
+# Las entradas de menú van **después** del bloque general de arriba, así que ésta
+# se agrega al final del `limine.conf`, acotada entre marcas para reescribirla sin
+# duplicarla. No persiste necesariamente a una regeneración posterior de
+# `limine-update` —eso lo gestiona limine-entry-tool, que es justo lo que hoy no
+# detecta Windows—: deja el dual-boot resuelto al menos en el primer arranque.
+def _bloque_windows():
+    """El bloque de la entrada de chainload de Windows para `limine.conf`."""
+    return "\n".join(
+        [
+            WIN_INICIO,
+            "/Windows",
+            "    protocol: efi_chainload",
+            f"    path: {WINDOWS_EFI_EN_LIMINE}",
+            WIN_FIN,
+        ]
+    )
+
+
+def _conf_con_entrada_windows(conf_texto, bloque):
+    """Pone `bloque` al **final** de `conf_texto`, reemplazando el que hubiera.
+
+    Idempotente como `_conf_con_bloque`, pero al final en vez de al tope: la
+    entrada de Windows es una entrada de menú, y esas van después del bloque
+    general. Función pura para poder probarla sin tocar archivos.
+    """
+    inicio = conf_texto.find(WIN_INICIO)
+    fin = conf_texto.find(WIN_FIN, inicio) if inicio != -1 else -1
+    if inicio != -1 and fin != -1:
+        resto = conf_texto[:inicio] + conf_texto[fin + len(WIN_FIN) :]
+    else:
+        resto = conf_texto
+    resto = resto.strip("\n")
+    return resto + "\n\n" + bloque + "\n" if resto else bloque + "\n"
+
+
+def _agregar_entrada_windows(destino):
+    """Agrega la entrada de chainload de Windows al `limine.conf`, si hay Windows.
+
+    Sólo si existe el `bootmgfw.efi` en la ESP del destino. Corre después de
+    `_escribir_branding_limine`, sobre el `limine.conf` que ya tiene las entradas
+    de Linux que generó `limine-update`.
+    """
+    conf = destino / LIMINE_CONF
+    if not conf.is_file():
+        return
+    if not (destino / WINDOWS_EFI).is_file():
+        return
+    conf.write_text(
+        _conf_con_entrada_windows(conf.read_text(encoding="utf-8"), _bloque_windows()),
+        encoding="utf-8",
+    )
+    registrar("Windows detectado: entrada de arranque agregada al menú de Limine")
+
+
+# ── Reconciliar las rutas del `limine.conf` ──────────────────────────────────
+#
+# El binario de Limine que instala archinstall vive en `boot/EFI/arch-limine/`
+# (UEFI) o arranca por `limine bios-install` (BIOS), y lee el **primer**
+# `limine.conf` de su volumen: el que archinstall deja estático al lado del
+# binario (`boot/EFI/arch-limine/limine.conf`) o en `boot/limine/limine.conf`.
+# Ese archivo gana sobre nuestro `boot/limine.conf` —que es un candidato
+# posterior—, así que sin esto el cmdline con AppArmor, el menú de instantáneas y
+# el estilo de VasakOS **nunca llegan al arranque**: quedan en un archivo que el
+# cargador no mira.
+#
+# El arreglo es quitar esa config estática. Al faltar, Limine cae al siguiente
+# candidato de su volumen, que es nuestro `boot/limine.conf` —el que
+# `limine-update` regenera en cada actualización de kernel, así que el arreglo
+# se sostiene en el tiempo—. Se conservan el binario (`BOOTX64.EFI`) y el
+# `limine-bios.sys`: sólo se borra el `limine.conf` de más.
+#
+# **Con guarda**: se hace sólo si nuestro `boot/limine.conf` ya tiene una entrada
+# de Linux arrancable. Si la generación falló, se deja la de archinstall, que
+# arranca aunque sin lo nuestro: nunca se deja el sistema sin un `limine.conf`
+# con una entrada de Linux.
+_PROTOCOLO = re.compile(r"^\s*protocol:\s*(\S+)", re.MULTILINE)
+
+
+def _tiene_entrada_arrancable(texto):
+    """Si el `limine.conf` tiene al menos una entrada de Linux (no un chainload).
+
+    Un `protocol: efi_chainload` (Windows) no cuenta: si lo único que quedó es la
+    entrada de Windows, quitar la config de archinstall dejaría el sistema sin
+    poder arrancar Linux.
+    """
+    return any(m.group(1) in ("linux", "efi") for m in _PROTOCOLO.finditer(texto))
+
+
+def _reconciliar_limine(destino):
+    """Quita la config estática de archinstall que ensombrece a la nuestra."""
+    conf = destino / LIMINE_CONF
+    try:
+        nuestro = conf.read_text(encoding="utf-8")
+    except OSError:
+        registrar(
+            f"no está /{LIMINE_CONF}: no se toca la config de archinstall "
+            "(el sistema arranca con la de archinstall)",
+            "warn",
+        )
+        return
+    if not _tiene_entrada_arrancable(nuestro):
+        registrar(
+            f"/{LIMINE_CONF} no tiene una entrada de Linux arrancable: se deja la "
+            "config de archinstall para no dejar el sistema sin arranque",
+            "warn",
+        )
+        return
+    for relativo in LIMINE_CONF_ARCHINSTALL:
+        estatica = destino / relativo
+        if not estatica.is_file():
+            continue
+        try:
+            estatica.unlink()
+        except OSError as error:
+            registrar(f"no se pudo quitar /{relativo}: {error}", "warn")
+            continue
+        registrar(f"quitada la config estática de Limine en /{relativo}")
+
+
 def _chroot(installation, orden, detalle):
     """Corre una orden en el chroot del destino anunciándola antes en el log.
 
@@ -975,6 +1112,12 @@ def _configurar_limine(destino, installation):
     # `limine-update`. No depende del sistema de archivos: va siempre.
     registrar("aplicando el estilo de VasakOS al menú de Limine…")
     _escribir_branding_limine(destino)
+    # Entrada de Windows para el dual-boot, si lo hay: `FIND_BOOTLOADERS` de
+    # limine-entry-tool 1.41.0 no lo detecta.
+    _agregar_entrada_windows(destino)
+    # Que el binario de Limine lea NUESTRA config y no la estática de archinstall,
+    # que de otro modo la ensombrece y deja todo lo de arriba sin efecto.
+    _reconciliar_limine(destino)
     # `limine-snapper-sync` mantiene el menú al día con snapper, que sólo existe
     # con btrfs: en ext4/xfs no hay instantáneas que sincronizar.
     if es_btrfs:
