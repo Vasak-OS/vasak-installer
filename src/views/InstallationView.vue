@@ -168,7 +168,7 @@ watch(
 
     <div class="space-y-4">
       <AlertMessage v-if="store.fallo" tone="error" icon="auto" :title="t('instalacion.falloTitulo')">
-        <p>{{ t('instalacion.falloTexto') }}</p>
+        <p>{{ t(store.discoIntacto ? 'instalacion.falloTextoIntacto' : 'instalacion.falloTexto') }}</p>
         <p class="mt-2 font-medium">{{ t('instalacion.falloDetalleTitulo') }}</p>
         <p class="mt-1 font-mono break-words">{{ store.fallo }}</p>
         <p class="mt-2">{{ t('instalacion.falloRegistroCompleto') }}</p>

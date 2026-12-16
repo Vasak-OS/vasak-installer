@@ -216,13 +216,15 @@ pub fn run() -> ! {
                         resultado: Resultado::correcto(json!({ "arrancada": true })),
                     },
                 );
-                let resultado = instalar(&salida, &grupo, &cancelado, &plan);
+                let disco_tocado = Arc::new(AtomicBool::new(false));
+                let resultado = instalar(&salida, &grupo, &cancelado, &plan, &disco_tocado);
                 match resultado {
                     Ok(()) => emitir(
                         &salida,
                         &Mensaje::Done {
                             ok: true,
                             error: None,
+                            disco_intacto: false,
                         },
                     ),
                     Err(e) => {
@@ -232,6 +234,7 @@ pub fn run() -> ! {
                             &Mensaje::Done {
                                 ok: false,
                                 error: Some(e),
+                                disco_intacto: !disco_tocado.load(Ordering::SeqCst),
                             },
                         );
                     }
@@ -409,12 +412,74 @@ fn version_archinstall() -> Option<String> {
     }
 }
 
+/// Traduce el resultado de la compuerta de espejos a lo que ve quien instala.
+///
+/// Una cancelación ya pedida se informa como tal, no como un espejo caído; el
+/// resto de los fallos dicen que no se tocó el disco. Separado de [`instalar`]
+/// para poder probar los tres caminos sin el flujo entero.
+fn mensaje_espejos(resultado: Result<(), String>, cancelado: bool) -> Result<(), String> {
+    match resultado {
+        Ok(()) => Ok(()),
+        Err(motivo) if cancelado => Err(motivo),
+        Err(motivo) => Err(format!(
+            "no se pudo sincronizar ningún espejo, así que no se tocó el disco: {motivo}. \
+             Revisá la conexión a internet o el mirrorlist y probá de nuevo."
+        )),
+    }
+}
+
+/// La compuerta de espejos de [`instalar`], aparte para poder probarla.
+///
+/// Arma la vigilancia, avisa por `salida` y traduce el resultado con
+/// [`mensaje_espejos`]. No se prueba con un espejo de verdad —eso pide pacman y
+/// red—, pero sí con una cancelación ya pedida: ahí
+/// [`conflictos::espejos_alcanzables`] corta sin lanzar nada y se recorre todo
+/// el cableado.
+fn compuerta_espejos(
+    salida: &Salida,
+    dir: &Path,
+    grupo: &GrupoProcesos,
+    cancelado: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    log(
+        salida,
+        Nivel::Info,
+        "comprobando que responda algún espejo…",
+    );
+    let vigilancia = conflictos::Vigilancia {
+        plazo: PLAZO_COMPROBACION,
+        cancelado,
+        grupo,
+    };
+    mensaje_espejos(
+        conflictos::espejos_alcanzables(dir, None, &vigilancia),
+        cancelado.load(Ordering::SeqCst),
+    )
+}
+
+/// La compuerta de espacio de [`instalar`], aparte para poder probarla.
+///
+/// Mira el espacio libre de `raiz` —la raíz del medio en vivo, donde el
+/// instalador y pacman escriben sus bases, logs y temporales— con
+/// [`conflictos::espacio_suficiente`]. En un equipo de prueba, con lugar de
+/// sobra, da `Ok`; el camino de poco espacio lo prueba `evaluar_espacio` sin
+/// filesystem de por medio.
+fn compuerta_espacio(salida: &Salida, raiz: &Path) -> Result<(), String> {
+    log(
+        salida,
+        Nivel::Info,
+        "comprobando que haya espacio en el medio en vivo…",
+    );
+    conflictos::espacio_suficiente(raiz)
+}
+
 /// Corre la instalación de punta a punta.
 fn instalar(
     salida: &Salida,
     grupo: &GrupoProcesos,
     cancelado: &Arc<AtomicBool>,
     plan: &PlanInstalacion,
+    disco_tocado: &AtomicBool,
 ) -> Result<(), String> {
     // ── Comprobaciones que van antes de tocar nada ──────────────────────────
     //
@@ -606,6 +671,26 @@ fn instalar(
         }
     };
 
+    // ── Que haya lugar en el medio en vivo ─────────────────────────────────
+    //
+    // La capa escribible del ISO es un tmpfs chico; si está por llenarse, la
+    // instalación se queda sin espacio a mitad de camino y se cuelga sin
+    // formatear nada visible —ENOSPC, aunque los paquetes vayan al disco
+    // destino—. Se mira antes que la de espejos: con el filesystem lleno, hasta
+    // el `pacman -Sy` de esa comprobación fallaría por espacio, y el aviso
+    // hablaría de un espejo que en realidad respondía.
+    compuerta_espacio(salida, Path::new("/"))?;
+
+    // ── Que responda algún espejo ──────────────────────────────────────────
+    //
+    // Lo primero que hace archinstall es `pacman -Syy`; con el espejo caído
+    // muere ahí, pero el disco ya quedó formateado y el error enterrado en su
+    // registro. Se comprueba acá, con el disco intacto. A diferencia del chequeo
+    // de conflictos de abajo —que tolera no poder comprobar—, un fallo acá **sí**
+    // frena: sin espejo no hay nada que instalar, y seguir sólo garantiza un
+    // disco en blanco y el mismo error, pero tarde.
+    compuerta_espejos(salida, Path::new(DIR_TRABAJO), grupo, cancelado)?;
+
     // ── Que los paquetes se puedan instalar juntos ─────────────────────────
     //
     // El último punto en que el disco está intacto. Una instalación murió acá
@@ -728,6 +813,11 @@ fn instalar(
     if cancelado.load(Ordering::SeqCst) {
         return Err("la instalación se canceló".to_string());
     }
+
+    // Punto sin retorno: archinstall formatea apenas arranca, así que de acá en
+    // más un fallo puede dejar el disco a medio escribir. Marcarlo acá es lo que
+    // deja a la interfaz distinguir «frenamos a tiempo» de «se cortó a mitad».
+    disco_tocado.store(true, Ordering::SeqCst);
 
     let mut proceso = comando
         .spawn()
@@ -918,6 +1008,31 @@ mod tests {
         // `$6$` + sal + `$` + hash. Más corto que esto significa que openssl
         // devolvió otra cosa.
         assert!(hash.len() > 20, "salió «{hash}»");
+    }
+
+    #[test]
+    fn la_compuerta_de_espejos_ok_pasa_sin_cambios() {
+        assert_eq!(mensaje_espejos(Ok(()), false), Ok(()));
+        assert_eq!(mensaje_espejos(Ok(()), true), Ok(()));
+    }
+
+    #[test]
+    fn una_cancelacion_se_informa_cruda_y_no_como_espejo_caido() {
+        assert_eq!(
+            mensaje_espejos(Err("m".to_string()), true),
+            Err("m".to_string())
+        );
+    }
+
+    #[test]
+    fn un_espejo_caido_dice_que_no_se_toco_el_disco() {
+        let e = mensaje_espejos(Err("TLS EOF".to_string()), false).unwrap_err();
+        assert!(
+            e.starts_with("no se pudo sincronizar ningún espejo"),
+            "salió «{e}»"
+        );
+        assert!(e.contains("no se tocó el disco"), "salió «{e}»");
+        assert!(e.contains("TLS EOF"), "salió «{e}»");
     }
 
     #[test]
@@ -1140,5 +1255,33 @@ mod tests {
         assert_eq!(modo, 0o600, "quedó en {modo:o}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn la_compuerta_frena_si_ya_se_cancelo() {
+        let dir = std::env::temp_dir().join(format!("vsk-test-compuerta-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let salida: Salida = Arc::new(Mutex::new(std::io::stdout()));
+        let grupo: GrupoProcesos = Arc::new(AtomicI32::new(0));
+        let cancelado = Arc::new(AtomicBool::new(true));
+
+        // Con la cancelación ya pedida nada se lanza —ni pacman—, así que corre
+        // igual donde no hay pacman ni root.
+        let resultado = compuerta_espejos(&salida, &dir, &grupo, &cancelado);
+
+        assert_eq!(resultado, Err("la instalación se canceló".to_string()));
+        assert_eq!(grupo.load(Ordering::SeqCst), 0);
+        assert!(!dir.join("espejos").exists(), "quedó la raíz de prueba");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn la_compuerta_de_espacio_deja_pasar_cuando_no_se_puede_medir() {
+        let salida: Salida = Arc::new(Mutex::new(std::io::stdout()));
+        assert_eq!(
+            compuerta_espacio(&salida, Path::new("/vasak-no-existe-para-la-prueba")),
+            Ok(())
+        );
     }
 }

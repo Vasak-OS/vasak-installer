@@ -197,6 +197,11 @@ disco:
   ext4Ayuda: The best known and the simplest. No snapshots, no compression.
   xfsNombre: XFS
   xfsAyuda: Fast with large files. No snapshots.
+  sinRollbackTitulo: No recovery or snapshots
+  sinRollback: >-
+    VasakOS recovery —rolling back if an update fails— and snapshots rely on
+    Btrfs subvolumes. They are unavailable with Ext4 or XFS. Choose Btrfs if you
+    want recovery from day one.
   cifrar: Encrypt the disk
   cifrarAyuda: >-
     The whole system is encrypted and you type a passphrase at every boot, before
@@ -418,6 +423,9 @@ instalacion:
   falloTexto: >-
     The disk is half-written: it has neither the new system nor what was there
     before. The log below says where it stopped.
+  falloTextoIntacto: >-
+    The disk was left untouched: your computer is just as it was. Check the
+    detail below, sort out whatever is needed, and try again.
   falloDetalleTitulo: Error detail
   falloRegistroCompleto: The full log is at /var/log/archinstall/install.log
   ayudanteCaidoTitulo: The privileged process was lost

@@ -202,7 +202,14 @@ pub enum Mensaje {
     Log { nivel: Nivel, linea: String },
     /// La instalación terminó, bien o mal. Es terminal: después de esto el
     /// ayudante cierra.
-    Done { ok: bool, error: Option<String> },
+    Done {
+        ok: bool,
+        error: Option<String>,
+        /// En un fallo, si el disco quedó intacto porque se frenó antes de
+        /// formatear. Con `ok: true` no significa nada.
+        #[serde(default)]
+        disco_intacto: bool,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -358,6 +365,26 @@ mod tests {
         assert!(!texto.contains("correo-caballo-bateria"), "{texto}");
         assert!(!texto.contains("otra-distinta"), "{texto}");
         assert!(!texto.contains("frase-del-disco"), "{texto}");
+    }
+
+    /// `disco_intacto` le dice a la interfaz que el fallo fue antes de formatear.
+    /// Tiene que viajar en el JSON, y un `Done` viejo sin el campo tiene que
+    /// seguir leyéndose como «disco tocado» (el valor seguro).
+    #[test]
+    fn el_fin_con_disco_intacto_viaja_y_sin_el_campo_es_falso() {
+        let fin = Mensaje::Done {
+            ok: false,
+            error: Some("espejo caído".into()),
+            disco_intacto: true,
+        };
+        let json = serde_json::to_string(&fin).unwrap();
+        assert!(json.contains(r#""disco_intacto":true"#), "{json}");
+
+        let viejo = r#"{"type":"done","ok":false,"error":"x"}"#;
+        match serde_json::from_str::<Mensaje>(viejo).unwrap() {
+            Mensaje::Done { disco_intacto, .. } => assert!(!disco_intacto),
+            otro => panic!("no es Done: {otro:?}"),
+        }
     }
 
     /// El `flatten` de `CuerpoPeticion` sobre `Peticion` es lo que permite

@@ -32,6 +32,7 @@
 //! nombre virtual que el otro ocupa. Es la misma regla que aplica pacman.
 
 use std::collections::BTreeSet;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -60,7 +61,11 @@ pub struct Choque {
 
 impl std::fmt::Display for Choque {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} y {} no pueden convivir (por «{}»)", self.uno, self.otro, self.por)
+        write!(
+            f,
+            "{} y {} no pueden convivir (por «{}»)",
+            self.uno, self.otro, self.por
+        )
     }
 }
 
@@ -126,7 +131,11 @@ pub fn leer_fichas(salida: &str) -> Vec<Ficha> {
         let continuacion = linea.starts_with(char::is_whitespace);
         if continuacion {
             if !campo.is_empty() {
-                let destino = if campo == "provee" { &mut provee } else { &mut conflictos };
+                let destino = if campo == "provee" {
+                    &mut provee
+                } else {
+                    &mut conflictos
+                };
                 sumar(destino, linea);
             }
             continue;
@@ -202,9 +211,15 @@ pub fn choques(fichas: &[Ficha]) -> Vec<Choque> {
 
     let mut duenos: std::collections::BTreeMap<&str, Vec<&str>> = std::collections::BTreeMap::new();
     for ficha in &unicas {
-        duenos.entry(ficha.nombre.as_str()).or_default().push(ficha.nombre.as_str());
+        duenos
+            .entry(ficha.nombre.as_str())
+            .or_default()
+            .push(ficha.nombre.as_str());
         for provisto in &ficha.provee {
-            duenos.entry(nombre_solo(provisto)).or_default().push(ficha.nombre.as_str());
+            duenos
+                .entry(nombre_solo(provisto))
+                .or_default()
+                .push(ficha.nombre.as_str());
         }
     }
 
@@ -285,8 +300,15 @@ fn correr(
     error_a: &Path,
     vigilancia: &Vigilancia,
 ) -> Result<bool, String> {
-    let archivo_salida =
-        std::fs::File::create(salida_a).map_err(|e| format!("no se pudo escribir la salida: {e}"))?;
+    // Si ya se pidió cancelar, no se lanza nada: el resultado es la cancelación,
+    // no un error de que falta pacman. En un entorno sin pacman —el runner del
+    // CI, o un Debian/Fedora de desarrollo— el spawn fallaría y taparía el
+    // motivo real, y la cancelación es lo que de verdad pasó.
+    if vigilancia.cancelado.load(Ordering::SeqCst) {
+        return Err("la instalación se canceló".to_string());
+    }
+    let archivo_salida = std::fs::File::create(salida_a)
+        .map_err(|e| format!("no se pudo escribir la salida: {e}"))?;
     let archivo_error =
         std::fs::File::create(error_a).map_err(|e| format!("no se pudo escribir el error: {e}"))?;
 
@@ -298,7 +320,9 @@ fn correr(
         // bajando archivos, y matando sólo al padre seguirían tirando de la red.
         .process_group(0);
 
-    let mut hijo = comando.spawn().map_err(|e| format!("no se pudo ejecutar pacman: {e}"))?;
+    let mut hijo = comando
+        .spawn()
+        .map_err(|e| format!("no se pudo ejecutar pacman: {e}"))?;
     let grupo = hijo.id() as i32;
     vigilancia.grupo.store(grupo, Ordering::SeqCst);
 
@@ -315,7 +339,10 @@ fn correr(
         }
         if empezo.elapsed() >= vigilancia.plazo {
             matar(grupo);
-            break Err(format!("pacman no contestó en {} s", vigilancia.plazo.as_secs()));
+            break Err(format!(
+                "pacman no contestó en {} s",
+                vigilancia.plazo.as_secs()
+            ));
         }
         std::thread::sleep(SONDEO);
     };
@@ -370,6 +397,153 @@ pub fn revisar(
     veredicto
 }
 
+/// ¿Responde algún espejo? — **comprobado antes de formatear.**
+///
+/// Lo primero que hace `pacstrap` es `pacman -Syy`: sincronizar las bases de los
+/// repositorios. Con el espejo caído muere ahí —pero para entonces el disco ya
+/// está formateado, y el error queda enterrado en el registro de archinstall—.
+/// Esto corre el mismo `pacman -Sy` antes, con el disco todavía intacto.
+///
+/// A diferencia de [`revisar`], **un fallo acá sí frena la instalación**: sin un
+/// espejo que responda no hay nada que instalar, así que seguir sólo garantiza un
+/// disco en blanco. Sólo comprueba que las bases se bajen; que después cada
+/// paquete esté y pueda convivir lo miran la resolución y [`revisar`].
+///
+/// shortcut: vuelve a sincronizar lo que [`revisar`] sincroniza enseguida
+/// después; en el camino feliz son unos segundos sobre tmpfs, y en el que
+/// importa —sin espejo— esto corta antes de que `revisar` llegue a correr. Si la
+/// doble sincronización llega a molestar, unificar las dos en una sola base.
+///
+/// `config` apunta a un `pacman.conf` propio —un espejo muerto, en la prueba de
+/// integración— en vez del del sistema. En producción es `None`.
+pub fn espejos_alcanzables(
+    dir: &Path,
+    config: Option<&Path>,
+    vigilancia: &Vigilancia,
+) -> Result<(), String> {
+    sincronizar(dir, config, vigilancia)
+}
+
+/// El trabajo de [`espejos_alcanzables`], con una costura para las pruebas.
+///
+/// `config` deja apuntar a un `pacman.conf` propio —un espejo muerto, en las
+/// pruebas— en vez del del sistema. En producción es `None`.
+fn sincronizar(dir: &Path, config: Option<&Path>, vigilancia: &Vigilancia) -> Result<(), String> {
+    let raiz = dir.join("espejos");
+    let db = raiz.join("var/lib/pacman");
+    let _ = std::fs::remove_dir_all(&raiz);
+    std::fs::create_dir_all(&db).map_err(|e| format!("no se pudo crear {}: {e}", db.display()))?;
+
+    let error = raiz.join("sync.err");
+    let mut comando = Command::new("pacman");
+    comando
+        .arg("-Sy")
+        .arg("--dbpath")
+        .arg(&db)
+        .arg("--noconfirm");
+    if let Some(config) = config {
+        comando.arg("--config").arg(config);
+    }
+    let resultado = correr(comando, &raiz.join("sync.out"), &error, vigilancia);
+
+    // El error se lee antes de borrar la raíz: `pacman` escribe ahí el motivo
+    // real —el TLS EOF del espejo, por ejemplo—, que es lo que hay que mostrar.
+    // El cierre sólo se evalúa en `Ok(false)`: ver [`interpretar_sync`].
+    let veredicto = interpretar_sync(resultado, || {
+        std::fs::read_to_string(&error)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    });
+
+    // Las bases bajadas son decenas de MiB en tmpfs: se borran pase lo que pase,
+    // igual que en [`revisar`].
+    let _ = std::fs::remove_dir_all(&raiz);
+    veredicto
+}
+
+/// Traduce el resultado de [`correr`] a un veredicto de sincronización.
+///
+/// `leer_error` da el stderr de `pacman`, y **sólo se lo llama en `Ok(false)`**
+/// —pacman corrió y salió con error—: leer el archivo en los otros casos sería
+/// trabajo al pepe. Es la parte con lógica, separada para poder probar los tres
+/// caminos sin pacman ni privilegios.
+fn interpretar_sync(
+    resultado: Result<bool, String>,
+    leer_error: impl FnOnce() -> String,
+) -> Result<(), String> {
+    match resultado {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(leer_error()),
+        Err(motivo) => Err(motivo),
+    }
+}
+
+/// El espacio libre mínimo que la capa escribible del medio en vivo necesita
+/// para instalar sin quedarse sin lugar a mitad de camino.
+///
+/// La raíz del ISO es un tmpfs chico —archiso lo limita a 256M por defecto; el
+/// perfil lo sube con `cow_spacesize`—. Ahí van las bases de pacman, los logs y
+/// los temporales de archinstall mientras corre. Si al empezar ya queda menos
+/// que esto, el riesgo real es `OSError: [Errno 28] No space left on device` y
+/// la instalación colgada en «instalando el sistema base». 300 MiB cubren esas
+/// escrituras con margen, y un medio en vivo sano arranca con mucho más.
+const MINIMO_LIBRE: u64 = 300 * 1024 * 1024;
+
+/// La compuerta de espacio, hermana de [`espejos_alcanzables`]: frena antes de
+/// formatear si la capa escribible del medio en vivo está por llenarse.
+///
+/// Sólo mira el espacio libre de `raiz` —la raíz del medio en vivo, donde el
+/// instalador y pacman escriben—. **Si no se puede medir, deja pasar**: es una
+/// red de seguridad contra el cuelgue por ENOSPC, no una barrera dura, y un
+/// `statvfs` que falla no puede dejar a nadie sin poder instalar.
+pub fn espacio_suficiente(raiz: &Path) -> Result<(), String> {
+    decidir_espacio(espacio_disponible(raiz), MINIMO_LIBRE)
+}
+
+/// Decide a partir de una medición ya tomada: `None` —no se pudo medir— deja
+/// pasar; `Some(libres)` lo resuelve [`evaluar_espacio`]. Pura, para probar los
+/// dos caminos con una medición controlada, sin tocar `/` ni medir dos veces.
+fn decidir_espacio(medicion: Option<u64>, minimo: u64) -> Result<(), String> {
+    match medicion {
+        Some(libres) => evaluar_espacio(libres, minimo),
+        None => Ok(()),
+    }
+}
+
+/// Decide si alcanza el espacio. Pura: función de los bytes libres y el mínimo,
+/// separada para probar los dos caminos sin tocar ningún filesystem.
+fn evaluar_espacio(libres: u64, minimo: u64) -> Result<(), String> {
+    if libres >= minimo {
+        return Ok(());
+    }
+    Err(format!(
+        "poco espacio en el medio en vivo: {} MiB libres, y hacen falta al menos \
+         {} MiB. La instalación se quedaría sin espacio y se colgaría. Reiniciá y \
+         agregá `cow_spacesize=2G` en el menú de arranque, o usá un ISO más nuevo.",
+        libres / 1024 / 1024,
+        minimo / 1024 / 1024,
+    ))
+}
+
+/// Bytes libres en el filesystem de `dir`, o `None` si no se pueden leer.
+///
+/// `statvfs` sobre la raíz del medio en vivo (overlayfs) informa la capa
+/// escribible —el tmpfs de `cow_spacesize`—, que es justo la que se llena.
+fn espacio_disponible(dir: &Path) -> Option<u64> {
+    let ruta = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    // SEGURIDAD: `statvfs` sólo lee metadatos del filesystem de `ruta`; no
+    // escribe nada ni toma memoria del proceso.
+    let mut info: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(ruta.as_ptr(), &mut info) } != 0 {
+        return None;
+    }
+    // `f_bavail` está en unidades de `f_frsize`: bloques disponibles para quien
+    // no es root. El helper es root, pero tmpfs no reserva bloques, así que da
+    // lo mismo y éste es el número conservador.
+    Some(info.f_bavail as u64 * info.f_frsize as u64)
+}
+
 /// El trabajo de [`revisar`], sin la limpieza.
 ///
 /// Separado para que la raíz de prueba se borre por los dos caminos sin repetir
@@ -417,7 +591,11 @@ fn veredicto(
 /// no que el paquete sea raro.
 fn faltantes<'n>(nombres: &'n [String], fichas: &[Ficha]) -> Vec<&'n str> {
     let descritos: BTreeSet<&str> = fichas.iter().map(|f| f.nombre.as_str()).collect();
-    nombres.iter().map(String::as_str).filter(|n| !descritos.contains(n)).collect()
+    nombres
+        .iter()
+        .map(String::as_str)
+        .filter(|n| !descritos.contains(n))
+        .collect()
 }
 
 /// Unos pocos nombres para el mensaje, no los seiscientos.
@@ -429,7 +607,11 @@ fn muestra(nombres: &[&str]) -> String {
     if nombres.len() <= TOPE {
         return nombres.join(", ");
     }
-    format!("{} y {} más", nombres[..TOPE].join(", "), nombres.len() - TOPE)
+    format!(
+        "{} y {} más",
+        nombres[..TOPE].join(", "),
+        nombres.len() - TOPE
+    )
 }
 
 /// Los nombres de todo lo que se instalaría, dependencias incluidas.
@@ -493,8 +675,12 @@ fn copiar_base(db: &Path) -> Result<(), String> {
     let destino = db.join("sync");
     std::fs::create_dir_all(&destino).map_err(|e| e.to_string())?;
 
-    let entradas = std::fs::read_dir(origen)
-        .map_err(|e| format!("no hay base de datos sincronizada en {}: {e}", origen.display()))?;
+    let entradas = std::fs::read_dir(origen).map_err(|e| {
+        format!(
+            "no hay base de datos sincronizada en {}: {e}",
+            origen.display()
+        )
+    })?;
     let mut copiados = 0;
     for entrada in entradas.flatten() {
         if entrada.path().is_file() {
@@ -544,13 +730,17 @@ fn describir(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// Una vigilancia para los tests: plazo corto, sin cancelación pedida.
     ///
     /// Devuelve también los dos átomos, porque `Vigilancia` los presta y tienen
     /// que vivir tanto como ella.
     fn vigilancia() -> (Box<AtomicBool>, Box<AtomicI32>) {
-        (Box::new(AtomicBool::new(false)), Box::new(AtomicI32::new(0)))
+        (
+            Box::new(AtomicBool::new(false)),
+            Box::new(AtomicI32::new(0)),
+        )
     }
 
     fn ficha(nombre: &str, provee: &[&str], conflictos: &[&str]) -> Ficha {
@@ -626,7 +816,11 @@ Replaces        : None
     fn el_mismo_paquete_en_dos_repositorios_se_lee_dos_veces_y_no_choca() {
         // `pacman -Si jack2` con el paquete en `extra` y en un repo de CachyOS
         // lo imprime dos veces seguidas. Chocaría consigo mismo por `jack`.
-        let texto = format!("{}\n{}", SALIDA.split("\n\n").next().unwrap(), SALIDA.split("\n\n").next().unwrap());
+        let texto = format!(
+            "{}\n{}",
+            SALIDA.split("\n\n").next().unwrap(),
+            SALIDA.split("\n\n").next().unwrap()
+        );
         let fichas = leer_fichas(&texto);
 
         assert_eq!(fichas.len(), 2, "las dos entradas se leen");
@@ -723,7 +917,10 @@ Replaces        : None
         let nombres = vec!["jack2".to_string(), "pipewire-jack".to_string()];
 
         assert_eq!(faltantes(&nombres, &[]), vec!["jack2", "pipewire-jack"]);
-        assert_eq!(faltantes(&nombres, &leer_fichas(SALIDA)), Vec::<&str>::new());
+        assert_eq!(
+            faltantes(&nombres, &leer_fichas(SALIDA)),
+            Vec::<&str>::new()
+        );
     }
 
     #[test]
@@ -758,8 +955,16 @@ Replaces        : None
         std::fs::create_dir_all(&dir).expect("crear el directorio de prueba");
 
         let (cancelado, grupo) = vigilancia();
-        let v = Vigilancia { plazo: Duration::from_secs(30), cancelado: &cancelado, grupo: &grupo };
-        let _ = revisar(&["este-paquete-no-existe-en-ningun-repositorio".to_string()], &dir, &v);
+        let v = Vigilancia {
+            plazo: Duration::from_secs(30),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
+        let _ = revisar(
+            &["este-paquete-no-existe-en-ningun-repositorio".to_string()],
+            &dir,
+            &v,
+        );
 
         assert!(!dir.join("resolucion").exists(), "quedó la raíz de prueba");
         let _ = std::fs::remove_dir_all(&dir);
@@ -776,14 +981,25 @@ Replaces        : None
 
         let (cancelado, grupo) = vigilancia();
         cancelado.store(true, Ordering::SeqCst);
-        let v = Vigilancia { plazo: Duration::from_secs(60), cancelado: &cancelado, grupo: &grupo };
+        let v = Vigilancia {
+            plazo: Duration::from_secs(60),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
 
         let empezo = Instant::now();
         let resultado = revisar(&["vasakos-desktop".to_string()], &dir, &v);
 
-        assert!(resultado.is_err(), "una cancelación no puede dar un veredicto");
+        assert!(
+            resultado.is_err(),
+            "una cancelación no puede dar un veredicto"
+        );
         // Sin esperar los 60 s del plazo ni lo que tarde la sincronización.
-        assert!(empezo.elapsed() < Duration::from_secs(10), "tardó {:?}", empezo.elapsed());
+        assert!(
+            empezo.elapsed() < Duration::from_secs(10),
+            "tardó {:?}",
+            empezo.elapsed()
+        );
         // Y el grupo queda en cero: un número que ya no es de nadie podría ser
         // el de otro proceso que reutilizó el pid.
         assert_eq!(grupo.load(Ordering::SeqCst), 0);
@@ -792,12 +1008,160 @@ Replaces        : None
     }
 
     #[test]
+    fn cancelar_corta_la_comprobacion_de_espejos_enseguida() {
+        // Igual que con `revisar`: es antes de tocar el disco, cancelar tiene que
+        // ser gratis. No depende de root ni de la red: la cancelación se atiende
+        // antes de mirar a pacman.
+        let dir = std::env::temp_dir().join(format!("vasak-espejos-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("crear el directorio de prueba");
+
+        let (cancelado, grupo) = vigilancia();
+        cancelado.store(true, Ordering::SeqCst);
+        let v = Vigilancia {
+            plazo: Duration::from_secs(60),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
+
+        // Con la cancelación ya pedida corta antes de mirar a pacman, así que no
+        // hace falta un espejo de verdad: `None` es el `pacman.conf` del sistema.
+        let empezo = Instant::now();
+        let resultado = sincronizar(&dir, None, &v);
+
+        assert_eq!(resultado, Err("la instalación se canceló".to_string()));
+        assert!(
+            empezo.elapsed() < Duration::from_secs(10),
+            "tardó {:?}",
+            empezo.elapsed()
+        );
+        assert_eq!(grupo.load(Ordering::SeqCst), 0);
+        assert!(!dir.join("espejos").exists(), "quedó la raíz de prueba");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn espejos_alcanzables_cancelado_no_lanza_pacman_ni_deja_restos() {
+        // Es la puerta pública: con la cancelación ya pedida corta sin spawnear
+        // nada, así que anda también donde no hay pacman ni root.
+        let dir = std::env::temp_dir().join(format!("vasak-espejos-pub-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("crear el directorio de prueba");
+
+        let (cancelado, grupo) = vigilancia();
+        cancelado.store(true, Ordering::SeqCst);
+        let v = Vigilancia {
+            plazo: Duration::from_secs(60),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
+
+        assert_eq!(
+            espejos_alcanzables(&dir, None, &v),
+            Err("la instalación se canceló".to_string())
+        );
+        assert_eq!(grupo.load(Ordering::SeqCst), 0);
+        assert!(!dir.join("espejos").exists(), "quedó la raíz de prueba");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Un directorio propio para cada prueba de `correr`.
+    fn dir_de_prueba(nombre: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vasak-{nombre}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("crear el directorio de prueba");
+        dir
+    }
+
+    #[test]
+    fn correr_con_un_comando_que_falla_da_ok_false() {
+        // `sh` existe en cualquier runner: ejercita el camino real de lanzar,
+        // esperar y dejar el stderr en el archivo, sin pacman ni root.
+        let dir = dir_de_prueba("correr-falla");
+        let (cancelado, grupo) = vigilancia();
+        let v = Vigilancia {
+            plazo: Duration::from_secs(60),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
+        let mut comando = Command::new("sh");
+        comando.arg("-c").arg("echo 'TLS EOF' 1>&2; exit 1");
+        let error = dir.join("sync.err");
+
+        let resultado = correr(comando, &dir.join("sync.out"), &error, &v);
+
+        assert_eq!(resultado, Ok(false));
+        let texto = std::fs::read_to_string(&error).expect("leer el error");
+        assert!(texto.contains("TLS EOF"), "el error fue {texto:?}");
+        // Al terminar deja el grupo en cero: no apunta a un proceso ya muerto.
+        assert_eq!(grupo.load(Ordering::SeqCst), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn correr_con_un_comando_que_anda_da_ok_true() {
+        let dir = dir_de_prueba("correr-anda");
+        let (cancelado, grupo) = vigilancia();
+        let v = Vigilancia {
+            plazo: Duration::from_secs(60),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
+        let mut comando = Command::new("sh");
+        comando.arg("-c").arg("exit 0");
+
+        let resultado = correr(comando, &dir.join("sync.out"), &dir.join("sync.err"), &v);
+
+        assert_eq!(resultado, Ok(true));
+        assert_eq!(grupo.load(Ordering::SeqCst), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn la_sincronizacion_exitosa_no_lee_el_error() {
+        let leido = std::cell::Cell::new(false);
+        let r = interpretar_sync(Ok(true), || {
+            leido.set(true);
+            "no debería leerse".into()
+        });
+        assert_eq!(r, Ok(()));
+        assert!(!leido.get(), "se leyó el error en un éxito");
+    }
+
+    #[test]
+    fn la_sincronizacion_fallida_devuelve_el_stderr_de_pacman() {
+        let leido = std::cell::Cell::new(0);
+        let r = interpretar_sync(Ok(false), || {
+            leido.set(leido.get() + 1);
+            "TLS EOF".into()
+        });
+        assert_eq!(r, Err("TLS EOF".to_string()));
+        assert_eq!(leido.get(), 1, "el cierre se llama una sola vez");
+    }
+
+    #[test]
+    fn un_error_al_correr_pacman_pasa_tal_cual_sin_leer_el_error() {
+        let leido = std::cell::Cell::new(false);
+        let r = interpretar_sync(Err("x".to_string()), || {
+            leido.set(true);
+            "no debería leerse".into()
+        });
+        assert_eq!(r, Err("x".to_string()));
+        assert!(!leido.get(), "se leyó el error en un Err");
+    }
+
+    #[test]
     fn sin_paquetes_no_hay_nada_que_comprobar() {
         // Y no se arma ninguna raíz de prueba: el directorio no existe, así que
         // si intentara crearla, esto fallaría.
         let inexistente = Path::new("/no/existe/este/directorio");
         let (cancelado, grupo) = vigilancia();
-        let v = Vigilancia { plazo: Duration::from_secs(1), cancelado: &cancelado, grupo: &grupo };
+        let v = Vigilancia {
+            plazo: Duration::from_secs(1),
+            cancelado: &cancelado,
+            grupo: &grupo,
+        };
 
         assert_eq!(revisar(&[], inexistente, &v), Ok(Vec::new()));
     }
@@ -815,5 +1179,67 @@ Replaces        : None
             "jack2 y pipewire-jack no pueden convivir (por «jack»)"
         );
     }
-}
 
+    #[test]
+    fn con_menos_espacio_del_minimo_frena_y_guia_a_cow_spacesize() {
+        let minimo = 300 * 1024 * 1024;
+        let e = evaluar_espacio(minimo - 1, minimo).unwrap_err();
+        assert!(e.contains("cow_spacesize"), "salió «{e}»");
+        assert!(e.contains("299 MiB libres"), "salió «{e}»");
+        assert!(e.contains("300 MiB"), "salió «{e}»");
+        assert!(evaluar_espacio(0, minimo).is_err());
+    }
+
+    #[test]
+    fn con_justo_el_minimo_o_mas_espacio_deja_pasar() {
+        let minimo = 300 * 1024 * 1024;
+        assert_eq!(evaluar_espacio(minimo, minimo), Ok(()));
+        assert_eq!(evaluar_espacio(minimo + 1, minimo), Ok(()));
+        assert_eq!(evaluar_espacio(u64::MAX, minimo), Ok(()));
+    }
+
+    #[test]
+    fn el_espacio_libre_de_la_raiz_se_puede_medir() {
+        // Cero bytes libres también es una medición válida: sólo importa que `statvfs` responda.
+        assert!(espacio_disponible(Path::new("/")).is_some());
+    }
+
+    #[test]
+    fn una_ruta_que_no_se_puede_medir_no_cuenta_como_espacio() {
+        assert_eq!(
+            espacio_disponible(Path::new("/no/existe/para/nada/vasak")),
+            None
+        );
+        // Un NUL en la ruta no entra en un `CString`.
+        assert_eq!(espacio_disponible(Path::new("/a\0b")), None);
+    }
+
+    #[test]
+    fn si_no_se_puede_medir_el_espacio_la_compuerta_deja_pasar() {
+        assert_eq!(
+            espacio_suficiente(Path::new("/no/existe/para/nada/vasak")),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn con_una_medicion_por_debajo_del_minimo_la_decision_frena() {
+        let e = decidir_espacio(Some(MINIMO_LIBRE - 1), MINIMO_LIBRE).unwrap_err();
+        assert!(e.contains("cow_spacesize"), "salió «{e}»");
+        assert!(decidir_espacio(Some(0), MINIMO_LIBRE).is_err());
+    }
+
+    #[test]
+    fn con_una_medicion_de_justo_el_minimo_o_mas_la_decision_deja_pasar() {
+        assert_eq!(decidir_espacio(Some(MINIMO_LIBRE), MINIMO_LIBRE), Ok(()));
+        assert_eq!(
+            decidir_espacio(Some(MINIMO_LIBRE + 1), MINIMO_LIBRE),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn sin_medicion_la_decision_deja_pasar() {
+        assert_eq!(decidir_espacio(None, MINIMO_LIBRE), Ok(()));
+    }
+}

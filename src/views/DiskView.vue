@@ -408,6 +408,18 @@ onMounted(async () => {
           :label="t('disco.sistemaArchivos')"
           variant="card"
         />
+        <!-- El rollback (snapper + grub-btrfs) vive sobre los subvolúmenes de
+             btrfs: con ext4 o XFS no hay instantáneas ni vuelta atrás, y nadie
+             avisa después. El aviso no bloquea: quien lo quiera, lo elige igual. -->
+        <AlertMessage
+          v-if="store.eleccion.sistemaArchivos !== 'btrfs'"
+          tone="warning"
+          icon="auto"
+          :title="t('disco.sinRollbackTitulo')"
+          class="mt-3"
+        >
+          {{ t('disco.sinRollback') }}
+        </AlertMessage>
       </ConfigSection>
 
       <Panel>
