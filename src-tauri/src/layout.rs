@@ -58,24 +58,24 @@ const RESERVA_FINAL_MIB: u64 = 1;
 /// antes de formatear.
 pub const MINIMO_GIB: u64 = 20;
 
-/// Cuánto tiene que medir un ESP que ya existe para poder reusarlo.
+/// Cuánto tiene que medir un ESP que ya existe para poder reusarlo: lo mismo que
+/// uno nuevo (`ARRANQUE_MIB`).
 ///
 /// No es una preferencia: es el mismo cálculo que fija `ARRANQUE_MIB`. En
 /// VasakOS el ESP se monta en `/boot`, así que adentro viven el kernel, **los
 /// dos** initramfs —el normal y el de respaldo— y el microcódigo, y cada
-/// actualización de kernel los reescribe; con Limine, además, los kernels de
-/// cada instantánea arrancable. Ahí está anotado por qué 512 MiB deja al sistema
-/// al borde y por qué lo recomendable son ahora 2 GiB (`ARRANQUE_MIB`).
+/// actualización de kernel los reescribe; con Limine, además,
+/// `limine-snapper-sync` copia los kernels e initramfs de hasta
+/// `MAX_SNAPSHOT_ENTRIES` instantáneas. Ese tope es fijo (está en el plugin): no
+/// se achica con el ESP, así que por debajo de `ARRANQUE_MIB` las copias se
+/// comen el espacio del kernel normal y la primera actualización que no entra
+/// deja un sistema que no arranca. Por eso un ESP ajeno más chico no se reusa.
 ///
-/// 512 es entonces el piso absoluto, no lo recomendable: con un ESP de ese
-/// tamaño entran pocas instantáneas en el menú antes de llenarse. Se acepta
-/// igual porque un ESP ajeno es lo que es y no se puede agrandar sin mover
-/// particiones.
-///
-/// **Un Windows recién instalado no llega**: su ESP es de 100 MiB, porque ahí
-/// adentro guarda sólo su cargador. Ese caso no se rechaza: se le crea uno
-/// propio al lado y el de Windows no se toca. Ver `esp_del_plan`.
-const MINIMO_ESP_REUSABLE_MIB: u64 = 512;
+/// **Un ESP ajeno más chico no se rechaza** (al instalar al lado): se le crea
+/// uno propio en el hueco libre y el de al lado no se toca, igual que con los
+/// 100 MiB de un Windows de fábrica. En un dual boot eso deja dos ESP, el ajeno
+/// con su cargador intacto. Ver `esp_del_plan`.
+const MINIMO_ESP_REUSABLE_MIB: u64 = ARRANQUE_MIB;
 
 /// Un disco tal como lo ve el sondeo.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1344,7 +1344,8 @@ mod tests {
             SistemaArchivos::Xfs,
         ] {
             for cifrar in [false, true] {
-                let disco = disco_con_windows(500, 512);
+                // Un ESP ajeno que sí alcanza: del mismo tamaño que uno nuevo.
+                let disco = disco_con_windows(500, ARRANQUE_MIB);
                 let plan = planificar_junto_a(&disco, Firmware::Uefi, fs, cifrar).unwrap();
 
                 let esp = plan
@@ -1453,6 +1454,44 @@ mod tests {
                     assert_eq!(p.tamano_mib * MIB % MIB, 0);
                 }
             }
+        }
+    }
+
+    /// **Un ESP ajeno que no llega a `ARRANQUE_MIB` no se reusa, aunque antes
+    /// pasara.**
+    ///
+    /// `limine-snapper-sync` copia a `/boot` los kernels e initramfs de hasta
+    /// tres instantáneas, y ese tope es fijo. Un ESP de 512 o 1024 MiB se llena
+    /// y la primera actualización de kernel que no entra deja un sistema que no
+    /// arranca. Se hace uno propio en el hueco y el ajeno queda intacto.
+    #[test]
+    fn un_esp_ajeno_menor_al_de_arranque_no_se_reusa_y_queda_intacto() {
+        for esp_mib in [512, 1024] {
+            let disco = disco_con_windows(500, esp_mib);
+            let plan =
+                planificar_junto_a(&disco, Firmware::Uefi, SistemaArchivos::Btrfs, false).unwrap();
+
+            let esp = plan.particiones.iter().find(|p| p.rol == Rol::Esp).unwrap();
+            assert_eq!(
+                esp.accion,
+                Accion::Crear,
+                "{esp_mib} MiB: se reusó el ajeno"
+            );
+            assert_eq!(esp.ruta, None, "{esp_mib} MiB");
+            assert_eq!(esp.tamano_mib, ARRANQUE_MIB, "{esp_mib} MiB");
+
+            // El ajeno no entra al plan ni a lo que se pierde, y sigue en el disco.
+            assert!(
+                !plan
+                    .particiones
+                    .iter()
+                    .any(|p| p.ruta.as_deref() == Some("/dev/sda1")),
+                "{esp_mib} MiB: el ESP ajeno entró en el plan: {:?}",
+                plan.particiones
+            );
+            assert!(plan.a_destruir(&disco).is_empty(), "{esp_mib} MiB");
+            assert_eq!(disco.particiones[0].ruta, "/dev/sda1");
+            assert_eq!(disco.particiones[0].tamano_bytes, esp_mib * MIB);
         }
     }
 
@@ -1569,23 +1608,21 @@ mod tests {
     #[test]
     fn con_el_esp_chico_y_sin_hueco_no_hay_salida() {
         // `C:` ocupa la mitad de 42 GiB, así que quedan ~20,9 libres: alcanzan
-        // para la raíz sola pero no para la raíz **más** el GiB del ESP nuevo.
-        // Con el mismo disco y un ESP reusable, el plan sale.
+        // para la raíz sola pero no para la raíz **más** el ESP nuevo de
+        // `ARRANQUE_MIB`.
         let disco = disco_con_windows(42, 100);
         assert!(matches!(
             planificar_junto_a(&disco, Firmware::Uefi, SistemaArchivos::Btrfs, false),
             Err(ErrorPlan::SinEspacioLibre { .. })
         ));
-        let mismo_pero_reusable = disco_con_windows(42, 512);
+        // Con el espacio del ESP nuevo de más, el mismo disco sí entra: el que
+        // falla es ese hueco, no el disco. (Un ESP ajeno reusable no sirve de
+        // contraste: al medir `ARRANQUE_MIB` ocupa lo mismo que el nuevo.)
+        let mut con_lugar = disco_con_windows(42, 100);
+        con_lugar.tamano_bytes += ARRANQUE_MIB * MIB;
         assert!(
-            planificar_junto_a(
-                &mismo_pero_reusable,
-                Firmware::Uefi,
-                SistemaArchivos::Btrfs,
-                false
-            )
-            .is_ok(),
-            "el que falla es el GiB del ESP nuevo, no el disco"
+            planificar_junto_a(&con_lugar, Firmware::Uefi, SistemaArchivos::Btrfs, false).is_ok(),
+            "el que falla es el espacio del ESP nuevo, no el disco"
         );
     }
 
@@ -1678,20 +1715,6 @@ mod tests {
         assert!(crear_esp(hueco).is_ok());
     }
 
-    /// El piso de reuso no sube con el ESP nuevo: uno ajeno de 512 o 1024 MiB
-    /// se sigue conservando, no se rechaza ni se hace otro.
-    #[test]
-    fn un_esp_ajeno_de_512_o_1024_mib_se_sigue_reusando() {
-        for esp_mib in [512, 1024] {
-            let disco = disco_con_windows(500, esp_mib);
-            let plan =
-                planificar_junto_a(&disco, Firmware::Uefi, SistemaArchivos::Btrfs, false).unwrap();
-            let esp = plan.particiones.iter().find(|p| p.rol == Rol::Esp).unwrap();
-            assert_eq!(esp.accion, Accion::Conservar, "ESP de {esp_mib} MiB");
-            assert_eq!(esp.ruta.as_deref(), Some("/dev/sda1"));
-        }
-    }
-
     /// **Instalar sobre una partición formatea ésa y sólo ésa.**
     ///
     /// La red de seguridad del modo, dicha como corresponde: no «el plan parece
@@ -1706,7 +1729,7 @@ mod tests {
             SistemaArchivos::Xfs,
         ] {
             for cifrar in [false, true] {
-                let disco = disco_con_windows(500, 512);
+                let disco = disco_con_windows(500, ARRANQUE_MIB);
                 let plan =
                     planificar_sobre(&disco, "/dev/sda3", Firmware::Uefi, fs, cifrar).unwrap();
 
@@ -2339,7 +2362,7 @@ mod tests {
         let mut inicio = MIB;
         let mut nuevas = Vec::new();
         for (n, tam_gib, fs, guid, os) in [
-            (1u32, 1u64, Some("vfat"), GUID_ESP, None),
+            (1u32, 2u64, Some("vfat"), GUID_ESP, None),
             (
                 2,
                 100,
@@ -2616,6 +2639,27 @@ mod tests {
             Err(ErrorPlan::EspChico { .. })
         ));
 
+        // Un ESP de 512 o 1024 MiB tampoco: `limine-snapper-sync` copia ahí los
+        // kernels de varias instantáneas y se llena. Antes de pedir
+        // `ARRANQUE_MIB` pasaban.
+        for mib in [512, 1024] {
+            let mut justo = disco_repartido();
+            justo.particiones[0].tamano_bytes = mib * MIB;
+            assert!(
+                matches!(
+                    planificar_manual(
+                        &justo,
+                        &[boot(), raiz()],
+                        Firmware::Uefi,
+                        SistemaArchivos::Btrfs,
+                        false
+                    ),
+                    Err(ErrorPlan::EspChico { .. })
+                ),
+                "un ESP de {mib} MiB no debería aceptarse"
+            );
+        }
+
         // Y una partición cifrada que se quiere conservar y montar: abrir
         // volúmenes LUKS que no son la raíz todavía no se hace, así que
         // montarla fallaría a mitad de la instalación.
@@ -2730,14 +2774,14 @@ mod tests {
                     particiones.push(ParticionExistente {
                         ruta: "/dev/sda1".into(),
                         inicio_bytes: cursor * MIB + desfase,
-                        tamano_bytes: 512 * MIB,
+                        tamano_bytes: ARRANQUE_MIB * MIB,
                         sistema_archivos: Some("vfat".into()),
                         etiqueta: Some("SYSTEM".into()),
                         numero: Some(1),
                         tipo_particion: Some(GUID_ESP.into()),
                         sistema_operativo: None,
                     });
-                    cursor += 512;
+                    cursor += ARRANQUE_MIB;
                 }
 
                 for (hueco, tamano, tipo) in tramos {
