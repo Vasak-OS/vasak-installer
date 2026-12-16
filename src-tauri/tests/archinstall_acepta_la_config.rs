@@ -216,8 +216,9 @@ fn disco() -> Disco {
 
 /// El mismo disco, pero con un Windows ya instalado y un hueco libre al final.
 ///
-/// El ESP es de 512 MiB y no de los 100 que hace Windows, porque con 100 el
-/// plan falla antes —a propósito— y no habría nada que pasarle a archinstall.
+/// El ESP es de 2 GiB (`ARRANQUE_MIB`), el piso para reusar un ESP ajeno: por
+/// debajo —como los ~100 MiB que hace Windows—, el plan manual lo rechaza con
+/// `EspChico` antes de que haya algo que pasarle a archinstall.
 fn disco_con_windows() -> Disco {
     let mib = 1024 * 1024;
     let mut d = disco();
@@ -225,7 +226,7 @@ fn disco_con_windows() -> Disco {
         ParticionExistente {
             ruta: "/dev/vda1".into(),
             inicio_bytes: mib,
-            tamano_bytes: 512 * mib,
+            tamano_bytes: 2048 * mib,
             sistema_archivos: Some("vfat".into()),
             etiqueta: Some("SYSTEM".into()),
             numero: Some(1),
@@ -234,7 +235,7 @@ fn disco_con_windows() -> Disco {
         },
         ParticionExistente {
             ruta: "/dev/vda2".into(),
-            inicio_bytes: 513 * mib,
+            inicio_bytes: 2049 * mib,
             tamano_bytes: 20 * 1024 * mib,
             sistema_archivos: Some("ntfs".into()),
             etiqueta: Some("Windows".into()),
