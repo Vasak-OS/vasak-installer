@@ -117,12 +117,16 @@ if not any(m.is_boot() and m.mountpoint for m in modificaciones):
         "archinstall moriría con «Could not detect boot at mountpoint»"
     )
 # En UEFI, `_add_limine_bootloader` exige además la partición EFI (esp y punto
-# de montaje).
-if any(m.is_efi() for m in modificaciones) and not any(
+# de montaje). Se condiciona por el firmware que el config registra en
+# `_vasakos.firmware`, no por si alguna partición trae la flag `esp`: un config
+# UEFI que perdiera la flag en TODAS las particiones, con el boot todavía válido
+# por `boot` + mountpoint, pasaría el chequeo de arriba y moriría igual en el
+# Limine de UEFI. BIOS se saltea, como corresponde.
+if cfg["_vasakos"]["firmware"] == "uefi" and not any(
     m.is_efi() and m.mountpoint for m in modificaciones
 ):
     problemas.append(
-        "hay un ESP pero ninguno con punto de montaje: el Limine de UEFI "
+        "UEFI necesita una partición ESP con punto de montaje: el Limine de UEFI "
         "muere con «Could not detect efi partition»"
     )
 
