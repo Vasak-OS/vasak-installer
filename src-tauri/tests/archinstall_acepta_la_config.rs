@@ -29,8 +29,8 @@ use std::process::Command;
 use vasak_installer_lib::archconfig::{configuracion, FuentesDePaquetes};
 use vasak_installer_lib::complementos::Aporte;
 use vasak_installer_lib::layout::{
-    planificar_borrando, planificar_junto_a, planificar_manual, planificar_sobre, Disco,
-    Firmware, ParticionExistente,
+    planificar_borrando, planificar_junto_a, planificar_manual, planificar_sobre, Disco, Firmware,
+    ParticionExistente,
 };
 use vasak_installer_lib::protocol::{
     AsignacionManual, EsquemaDisco, PlanInstalacion, Secretos, SistemaArchivos,
@@ -97,6 +97,34 @@ for partition in cfg["disk_config"]["device_modifications"][0]["partitions"]:
         problemas.append(f"{nombre}: empieza en un lugar que archinstall rechaza")
 
     modificaciones.append(mod)
+
+# La precondición de `add_bootloader`.
+#
+# Cuida una regresión real: una instalación murió con «ValueError: Could not
+# detect boot at mountpoint /mnt» porque `get_boot_partition()` devolvió None,
+# o sea que ninguna partición tenía a la vez la bandera `boot` y un punto de
+# montaje. Cada partición por separado estaba bien formada, así que lo de arriba
+# no lo veía: hay que mirar el conjunto.
+#
+# `get_boot_partition()` es `next(filter(is_boot y mountpoint))` sobre las
+# particiones. Se le pregunta a archinstall con sus `is_boot()` / `is_efi()`
+# REALES, sobre las `PartitionModification` ya construidas; sólo se repite el
+# filtro de una línea, para no armar un `DeviceModification` (pediría un
+# dispositivo real y enumerar discos, que necesita root).
+if not any(m.is_boot() and m.mountpoint for m in modificaciones):
+    problemas.append(
+        "ninguna partición tiene la bandera boot y un punto de montaje: "
+        "archinstall moriría con «Could not detect boot at mountpoint»"
+    )
+# En UEFI, `_add_limine_bootloader` exige además la partición EFI (esp y punto
+# de montaje).
+if any(m.is_efi() for m in modificaciones) and not any(
+    m.is_efi() and m.mountpoint for m in modificaciones
+):
+    problemas.append(
+        "hay un ESP pero ninguno con punto de montaje: el Limine de UEFI "
+        "muere con «Could not detect efi partition»"
+    )
 
 # Las instantáneas.
 #
@@ -568,7 +596,11 @@ fn ejecutar(json: &str) -> String {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("python3");
-    hijo.stdin.as_mut().unwrap().write_all(json.as_bytes()).unwrap();
+    hijo.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(json.as_bytes())
+        .unwrap();
     let salida = hijo.wait_with_output().unwrap();
     assert!(
         salida.status.success(),
