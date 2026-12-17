@@ -473,6 +473,81 @@ fn compuerta_espacio(salida: &Salida, raiz: &Path) -> Result<(), String> {
     conflictos::espacio_suficiente(raiz)
 }
 
+/// El disco cuya tabla de particiones hay que limpiar antes de archinstall, o
+/// `None` si no hay que tocar nada.
+///
+/// Sólo en instalación destructiva (`borrar_disco`): es ahí donde archinstall
+/// rehace la tabla entera, así que borrarla primero es gratis y evita que una
+/// GPT de respaldo corrupta o vieja —típicamente la que deja una corrida
+/// anterior que quedó a medias— impida que el `device_handler` de archinstall
+/// cargue el disco. Cuando no lo puede cargar, lo descarta en silencio y la
+/// instalación muere mucho después con «Could not detect boot at mountpoint».
+///
+/// En el camino manual que conserva particiones (reuso del ESP, dual-boot) no
+/// se limpia **nunca**: `Conservar` es justamente no destruir, y borrar la
+/// tabla se llevaría puesto lo que la persona eligió mantener. Por eso, además
+/// de `borrar_disco`, se exige que ninguna partición sea `Conservar`: si por un
+/// error las dos cosas coincidieran, no limpiar es el lado seguro.
+fn disco_a_limpiar<'a>(disco: &'a str, plan_disco: &layout::Plan) -> Option<&'a str> {
+    let conserva_algo = plan_disco
+        .particiones
+        .iter()
+        .any(|p| p.accion == layout::Accion::Conservar);
+    (plan_disco.borrar_disco && !conserva_algo).then_some(disco)
+}
+
+/// Borra la metadata de tabla de particiones del disco: GPT primaria, GPT de
+/// respaldo y MBR.
+///
+/// Es de **mejor esfuerzo**: si la herramienta no está o falla, se avisa y se
+/// sigue. Un fallo acá no deja el disco peor de lo que estaba —archinstall daría
+/// el mismo error— y frenar la instalación porque falta `sgdisk` sería peor que
+/// el problema que esto resuelve. `sgdisk --zap-all` es lo más certero para GPT
+/// porque borra también la copia de respaldo del final del disco, que es la que
+/// suele quedar apuntando afuera; `wipefs -a` es el respaldo si no está.
+fn limpiar_tabla_de_particiones(salida: &Salida, disco: &str) {
+    for (programa, args) in [("sgdisk", ["--zap-all", disco]), ("wipefs", ["-a", disco])] {
+        match Command::new(programa).args(args).output() {
+            Ok(resultado) if resultado.status.success() => {
+                log(
+                    salida,
+                    Nivel::Info,
+                    format!("se limpió la tabla de particiones vieja de {disco} con {programa}"),
+                );
+                return;
+            }
+            Ok(resultado) => {
+                log(
+                    salida,
+                    Nivel::Warn,
+                    format!(
+                        "{programa} no pudo limpiar {disco} ({}); se prueba con el siguiente",
+                        String::from_utf8_lossy(&resultado.stderr).trim()
+                    ),
+                );
+            }
+            Err(e) => {
+                log(
+                    salida,
+                    Nivel::Warn,
+                    format!(
+                        "no se pudo ejecutar {programa} para limpiar {disco} ({e}); se prueba \
+                         con el siguiente"
+                    ),
+                );
+            }
+        }
+    }
+    log(
+        salida,
+        Nivel::Warn,
+        format!(
+            "no se pudo limpiar la tabla de particiones de {disco}; si el disco trae una GPT \
+             corrupta, archinstall podría no poder cargarlo"
+        ),
+    );
+}
+
 /// Corre la instalación de punta a punta.
 fn instalar(
     salida: &Salida,
@@ -818,6 +893,16 @@ fn instalar(
     // más un fallo puede dejar el disco a medio escribir. Marcarlo acá es lo que
     // deja a la interfaz distinguir «frenamos a tiempo» de «se cortó a mitad».
     disco_tocado.store(true, Ordering::SeqCst);
+
+    // Limpiar la tabla de particiones vieja antes de arrancar archinstall, y
+    // sólo en instalación destructiva (ver `disco_a_limpiar`). Va acá, del lado
+    // del punto sin retorno, porque borrar la GPT ya es tocar el disco. Sin
+    // esto, una GPT de respaldo corrupta —la que deja una corrida anterior a
+    // medias— hace que archinstall ni cargue el disco y muera en «Could not
+    // detect boot».
+    if let Some(disco) = disco_a_limpiar(&plan.disco, &plan_disco) {
+        limpiar_tabla_de_particiones(salida, disco);
+    }
 
     let mut proceso = comando
         .spawn()
@@ -1283,5 +1368,46 @@ mod tests {
             compuerta_espacio(&salida, Path::new("/vasak-no-existe-para-la-prueba")),
             Ok(())
         );
+    }
+
+    fn particion_de_prueba(accion: layout::Accion) -> layout::ParticionPlaneada {
+        layout::ParticionPlaneada {
+            inicio_mib: 1,
+            tamano_mib: 512,
+            sistema_archivos: Some("ext4"),
+            punto_montaje: Some("/"),
+            opciones_montaje: Vec::new(),
+            banderas: Vec::new(),
+            subvolumenes: Vec::new(),
+            cifrada: false,
+            rol: layout::Rol::Raiz,
+            accion,
+            ruta: None,
+        }
+    }
+
+    fn plan_de_prueba(borrar_disco: bool, acciones: &[layout::Accion]) -> layout::Plan {
+        layout::Plan {
+            borrar_disco,
+            particiones: acciones.iter().map(|a| particion_de_prueba(*a)).collect(),
+        }
+    }
+
+    #[test]
+    fn se_limpia_el_disco_si_se_borra_todo_y_no_se_conserva_nada() {
+        let plan = plan_de_prueba(true, &[layout::Accion::Crear, layout::Accion::Formatear]);
+        assert_eq!(disco_a_limpiar("/dev/vda", &plan), Some("/dev/vda"));
+    }
+
+    #[test]
+    fn no_se_limpia_el_disco_si_no_se_borra_el_disco() {
+        let plan = plan_de_prueba(false, &[layout::Accion::Crear, layout::Accion::Formatear]);
+        assert_eq!(disco_a_limpiar("/dev/vda", &plan), None);
+    }
+
+    #[test]
+    fn no_se_limpia_el_disco_si_alguna_particion_se_conserva() {
+        let plan = plan_de_prueba(true, &[layout::Accion::Crear, layout::Accion::Conservar]);
+        assert_eq!(disco_a_limpiar("/dev/vda", &plan), None);
     }
 }
