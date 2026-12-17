@@ -293,7 +293,7 @@ pub enum Paso {
     SistemaBase,
     /// Los paquetes del escritorio de VasakOS.
     Escritorio,
-    /// initramfs, GRUB y la entrada de arranque.
+    /// initramfs, Limine y la entrada de arranque.
     Arranque,
     /// Cuentas, contraseñas y grupos.
     Usuarios,

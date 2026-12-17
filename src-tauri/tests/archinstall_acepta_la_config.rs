@@ -29,8 +29,8 @@ use std::process::Command;
 use vasak_installer_lib::archconfig::{configuracion, FuentesDePaquetes};
 use vasak_installer_lib::complementos::Aporte;
 use vasak_installer_lib::layout::{
-    planificar_borrando, planificar_junto_a, planificar_manual, planificar_sobre, Disco,
-    Firmware, ParticionExistente,
+    planificar_borrando, planificar_junto_a, planificar_manual, planificar_sobre, Disco, Firmware,
+    ParticionExistente,
 };
 use vasak_installer_lib::protocol::{
     AsignacionManual, EsquemaDisco, PlanInstalacion, Secretos, SistemaArchivos,
@@ -97,6 +97,38 @@ for partition in cfg["disk_config"]["device_modifications"][0]["partitions"]:
         problemas.append(f"{nombre}: empieza en un lugar que archinstall rechaza")
 
     modificaciones.append(mod)
+
+# La precondición de `add_bootloader`.
+#
+# Cuida una regresión real: una instalación murió con «ValueError: Could not
+# detect boot at mountpoint /mnt» porque `get_boot_partition()` devolvió None,
+# o sea que ninguna partición tenía a la vez la bandera `boot` y un punto de
+# montaje. Cada partición por separado estaba bien formada, así que lo de arriba
+# no lo veía: hay que mirar el conjunto.
+#
+# `get_boot_partition()` es `next(filter(is_boot y mountpoint))` sobre las
+# particiones. Se le pregunta a archinstall con sus `is_boot()` / `is_efi()`
+# REALES, sobre las `PartitionModification` ya construidas; sólo se repite el
+# filtro de una línea, para no armar un `DeviceModification` (pediría un
+# dispositivo real y enumerar discos, que necesita root).
+if not any(m.is_boot() and m.mountpoint for m in modificaciones):
+    problemas.append(
+        "ninguna partición tiene la bandera boot y un punto de montaje: "
+        "archinstall moriría con «Could not detect boot at mountpoint»"
+    )
+# En UEFI, `_add_limine_bootloader` exige además la partición EFI (esp y punto
+# de montaje). Se condiciona por el firmware que el config registra en
+# `_vasakos.firmware`, no por si alguna partición trae la flag `esp`: un config
+# UEFI que perdiera la flag en TODAS las particiones, con el boot todavía válido
+# por `boot` + mountpoint, pasaría el chequeo de arriba y moriría igual en el
+# Limine de UEFI. BIOS se saltea, como corresponde.
+if cfg["_vasakos"]["firmware"] == "uefi" and not any(
+    m.is_efi() and m.mountpoint for m in modificaciones
+):
+    problemas.append(
+        "UEFI necesita una partición ESP con punto de montaje: el Limine de UEFI "
+        "muere con «Could not detect efi partition»"
+    )
 
 # Las instantáneas.
 #
@@ -184,8 +216,9 @@ fn disco() -> Disco {
 
 /// El mismo disco, pero con un Windows ya instalado y un hueco libre al final.
 ///
-/// El ESP es de 512 MiB y no de los 100 que hace Windows, porque con 100 el
-/// plan falla antes —a propósito— y no habría nada que pasarle a archinstall.
+/// El ESP es de 2 GiB (`ARRANQUE_MIB`), el piso para reusar un ESP ajeno: por
+/// debajo —como los ~100 MiB que hace Windows—, el plan manual lo rechaza con
+/// `EspChico` antes de que haya algo que pasarle a archinstall.
 fn disco_con_windows() -> Disco {
     let mib = 1024 * 1024;
     let mut d = disco();
@@ -193,7 +226,7 @@ fn disco_con_windows() -> Disco {
         ParticionExistente {
             ruta: "/dev/vda1".into(),
             inicio_bytes: mib,
-            tamano_bytes: 512 * mib,
+            tamano_bytes: 2048 * mib,
             sistema_archivos: Some("vfat".into()),
             etiqueta: Some("SYSTEM".into()),
             numero: Some(1),
@@ -202,7 +235,7 @@ fn disco_con_windows() -> Disco {
         },
         ParticionExistente {
             ruta: "/dev/vda2".into(),
-            inicio_bytes: 513 * mib,
+            inicio_bytes: 2049 * mib,
             tamano_bytes: 20 * 1024 * mib,
             sistema_archivos: Some("ntfs".into()),
             etiqueta: Some("Windows".into()),
@@ -568,7 +601,11 @@ fn ejecutar(json: &str) -> String {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("python3");
-    hijo.stdin.as_mut().unwrap().write_all(json.as_bytes()).unwrap();
+    hijo.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(json.as_bytes())
+        .unwrap();
     let salida = hijo.wait_with_output().unwrap();
     assert!(
         salida.status.success(),
