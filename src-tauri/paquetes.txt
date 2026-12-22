@@ -29,6 +29,20 @@ vasakos-desktop
 linux
 linux-headers
 
+# EL GESTOR DE ARRANQUE
+#
+# Limine, con instantáneas arrancables desde el menú. `limine` lo instala
+# archinstall solo —fija `"bootloader": "Limine"` en `archconfig.rs`— y se
+# nombra acá igual que el kernel: no cuesta nada y deja el archivo legible como
+# «lo que tiene el sistema instalado». Los otros dos no los instala archinstall
+# y son los que hacen falta para las instantáneas: `limine-mkinitcpio-hook`
+# regenera `limine.conf` y arma el hook de overlayfs, y `limine-snapper-sync`
+# pone cada instantánea de snapper en el menú. La configuración que los activa la
+# escribe el plugin de post-instalación (`vasakos.py`).
+limine
+limine-mkinitcpio-hook
+limine-snapper-sync
+
 # FUENTES QUE NO VAN EN LA ISO
 #
 # `noto-fonts-extra` son 331 MB y era el paquete más grande de la imagen. No
