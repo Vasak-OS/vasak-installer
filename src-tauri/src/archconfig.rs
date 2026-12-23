@@ -471,15 +471,49 @@ pub fn configuracion(
 /// una clase de dispositivo, y sacar uno se nota mucho después: sin `video` el
 /// brillo no se cambia, sin `storage` no se montan discos externos, sin `uucp`
 /// no se abre un puerto serie.
+///
+/// `systemd-journal` no es un grupo de dispositivo: da lectura (y sólo lectura)
+/// del journal de sistema. Es lo que deja a Lince leer el registro del sistema
+/// con la habilidad `read_logs` en alcance `system` (vasak-assistant#105); sin
+/// él, `journalctl --system` del daemon de usuario no devuelve nada y la
+/// habilidad se muestra «no disponible». En Arch `adm` y `wheel` ya reciben esa
+/// lectura por la ACL que arma `systemd-tmpfiles`, pero declararlo explícito no
+/// depende de esa herencia transitoria y vale igual para el usuario sin `wheel`.
 const GRUPOS_ADMIN: &[&str] = &[
-    "wheel", "adm", "audio", "video", "network", "storage", "power", "lp", "optical", "scanner",
-    "rfkill", "uucp", "sys", "users",
+    "wheel",
+    "adm",
+    "audio",
+    "video",
+    "network",
+    "storage",
+    "power",
+    "lp",
+    "optical",
+    "scanner",
+    "rfkill",
+    "uucp",
+    "sys",
+    "users",
+    "systemd-journal",
 ];
 
-/// Los mismos menos `wheel`: es `wheel` lo que da sudo.
+/// Los mismos menos `wheel`: es `wheel` lo que da sudo. `systemd-journal` sí
+/// queda: la lectura del journal no es un privilegio de administrador.
 const GRUPOS_USUARIO: &[&str] = &[
-    "adm", "audio", "video", "network", "storage", "power", "lp", "optical", "scanner", "rfkill",
-    "uucp", "sys", "users",
+    "adm",
+    "audio",
+    "video",
+    "network",
+    "storage",
+    "power",
+    "lp",
+    "optical",
+    "scanner",
+    "rfkill",
+    "uucp",
+    "sys",
+    "users",
+    "systemd-journal",
 ];
 
 /// Arma `user_credentials.json`.
@@ -1036,6 +1070,33 @@ zsh";
         // de su propia pantalla.
         assert!(grupos.contains(&"video".to_string()));
         assert!(grupos.contains(&"audio".to_string()));
+    }
+
+    /// Lince lee el journal de sistema (`journalctl --system`) y eso lo da la
+    /// pertenencia a `systemd-journal`: tiene que estar en los dos tipos de
+    /// usuario, y sin sumar `wheel` al que no es administrador.
+    #[test]
+    fn el_usuario_queda_en_systemd_journal_para_leer_el_journal() {
+        for administrador in [true, false] {
+            let mut p = plan(false);
+            p.administrador = administrador;
+            let creds = credenciales(&p, "$6$x$y", None, None);
+            let grupos: Vec<&str> = creds["users"][0]["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|g| g.as_str().unwrap())
+                .collect();
+            assert!(
+                grupos.contains(&"systemd-journal"),
+                "administrador={administrador}: {grupos:?}"
+            );
+            assert_eq!(
+                grupos.contains(&"wheel"),
+                administrador,
+                "administrador={administrador}: {grupos:?}"
+            );
+        }
     }
 
     /// Los paquetes de los complementos se suman a los del escritorio.
