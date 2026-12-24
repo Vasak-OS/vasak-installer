@@ -1,7 +1,7 @@
 {
   "name": "vasak-installer",
   "private": true,
-  "version": "0.16.0",
+  "version": "0.17.0",
   "type": "module",
   "scripts": {
     "dev": "bunx --bun vite",
@@ -34,20 +34,20 @@
     "@vasakgroup/tauri-plugin-i18n": "^2.3.2",
     "@vasakgroup/vue-libvasak": "^2.24.1",
     "pinia": "^3.0.4",
-    "vue": "^3.5.47"
+    "vue": "^3.5.48"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.11",
+    "@biomejs/biome": "^2.6.12",
     "@happy-dom/global-registrator": "^21.0.4",
     "@tauri-apps/cli": "~2.12.6",
-    "@types/bun": "^1.4.5",
+    "@types/bun": "^1.5.0",
     "@types/node": "^26.6.12",
-    "@vitejs/plugin-vue": "^6.1.1",
-    "@vue/compiler-sfc": "^3.5.47",
+    "@vitejs/plugin-vue": "^6.1.2",
+    "@vue/compiler-sfc": "^3.5.48",
     "@vue/test-utils": "^2.6.0",
     "tailwindcss": "^4.3.5",
     "typescript": "^5.9.3",
     "vite": "^7.3.8",
-    "vue-tsc": "^3.4.1"
+    "vue-tsc": "^3.4.4"
   }
 }
