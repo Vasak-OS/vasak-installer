@@ -24,6 +24,7 @@ pub mod complementos;
 pub mod conflictos;
 pub mod hardware;
 pub mod helper;
+pub mod instancia_unica;
 pub mod layout;
 mod locales;
 pub mod probe;
@@ -42,6 +43,14 @@ pub fn run() {
         // instalador falla, el equipo se reinicia y la única constancia que queda
         // de por qué es lo que se escribió en el diario.
         .plugin(tauri_plugin_vsk_journal::init())
+        // Una sola ventana, siempre. Va **después** del diario a propósito: el
+        // gancho de pánico del diario tiene que instalarse primero (ver arriba).
+        // La segunda invocación no arranca otro backend —y por lo tanto tampoco
+        // otro canal privilegiado con el ayudante root—; su clausura corre
+        // dentro de este proceso y trae al frente la ventana que ya está.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            instancia_unica::traer_al_frente(app);
+        }))
         // El idioma de la sesión. **Con la ruta explícita de los catálogos**: el
         // plugin sólo prueba rutas relativas al ejecutable y al directorio de
         // trabajo, y ninguna existe cuando el binario está en /usr/bin.

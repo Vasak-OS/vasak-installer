@@ -1,6 +1,6 @@
 [package]
 name = "vasak-installer"
-version = "0.16.0"
+version = "0.17.0"
 description = "Instalador de VasakOS"
 authors = ["Vasak Group", "Joaquin (Pato) Decima"]
 edition = "2021"
@@ -52,6 +52,13 @@ tauri-plugin-config-manager = "2.13"
 tauri-plugin-i18n-vsk = "2.3.0"
 tauri-plugin-vsk-contextual-menu = "2"
 tauri-plugin-shell = "2"
+
+# Una sola ventana: la segunda invocación la atiende una clausura en el proceso
+# vivo (ver `instancia_unica.rs`) en vez de levantar otro backend.
+tauri-plugin-single-instance = "2"
+# Para pedirle al escritorio por D-Bus que traiga la ventana al frente: en
+# Wayland una aplicación no puede traerse sola (ver `instancia_unica.rs`).
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 # Para la ventana sin decoración: la barra propia necesita mover y redimensionar.
 # Y para bajar al `WebKitWebView` y afinarlo (ver `commands/webkit.rs`). Las dos
